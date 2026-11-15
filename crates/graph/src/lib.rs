@@ -34,7 +34,7 @@ pub use model::{
     Anchor, DockSizes, Edge, Frame, Graph, HEADER_PAIRS, Mark, MarkKind, Node, Placed, PortRecord,
     Presentation, VarKind, Variable, ancestors, bounds_of, dependency_key, descendants,
     duplicate_headers, empty_mapping, frame_members, header_pairs, python_arg_names,
-    run_fingerprint, sinks,
+    python_signature, run_fingerprint, sinks,
 };
 pub use protocol::{
     CHART_POINT_CAP, CellText, ColumnStats, Job, JobOp, PREVIEW_ROW_CAP, Reply, RunMode,

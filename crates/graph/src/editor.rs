@@ -685,21 +685,31 @@ impl Document {
     }
 
     fn sync_python_ports(&mut self, node_id: &str) {
-        let Some(node) = self.graph.node(node_id) else {
+        let Some(node) = self.graph.node(node_id).cloned() else {
             return;
         };
         if node.feature != "python" {
             return;
         }
-        let names = crate::model::python_arg_names(&node.param_str("code"));
-        if names.is_empty() {
+        // No complete `def run(...)` yet: keep the ports while the user types.
+        let Some(names) = crate::model::python_signature(&node.param_str("code")) else {
             return;
-        }
+        };
         let existing = node.input_ports();
         let mut inputs = Vec::new();
-        for name in &names {
+        // A new name in the place of a name that is gone is a rename: the
+        // port keeps its type, and its wire moves to the new name.
+        let mut renamed: Vec<(String, String)> = Vec::new();
+        for (index, name) in names.iter().enumerate() {
             if let Some(found) = existing.iter().find(|port| &port.name == name) {
                 inputs.push(found.clone());
+            } else if let Some(old) = existing.get(index).filter(|old| !names.contains(&old.name)) {
+                renamed.push((old.name.clone(), name.clone()));
+                inputs.push(PortRecord {
+                    name: name.clone(),
+                    accepts: old.accepts.clone(),
+                    multi: old.multi,
+                });
             } else {
                 inputs.push(PortRecord {
                     name: name.clone(),
@@ -707,6 +717,18 @@ impl Document {
                     multi: false,
                 });
             }
+        }
+        if !renamed.is_empty() {
+            let id = node_id.to_string();
+            self.mutate(|graph| {
+                for edge in &mut graph.edges {
+                    if edge.to == id
+                        && let Some((_, new)) = renamed.iter().find(|(old, _)| *old == edge.to_port)
+                    {
+                        edge.to_port = new.clone();
+                    }
+                }
+            });
         }
         let output = node
             .output
@@ -2153,5 +2175,39 @@ mod tests {
         assert!(doc.graph().nodes.is_empty(), "one undo removes both");
         assert!(doc.redo());
         assert_eq!(doc.graph().nodes.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod python_port_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn renaming_an_argument_keeps_its_wire() {
+        let mut doc = Document::new();
+        let reader = doc.add_node("read_csv", Point::new(0.0, 0.0)).unwrap();
+        let code = doc.add_node("python", Point::new(300.0, 0.0)).unwrap();
+        doc.connect(&reader, "out", &code, "df").unwrap();
+        doc.set_param(
+            &code,
+            "code",
+            json!("def run(orders):\n    return orders\n"),
+        );
+        let edges = &doc.graph().edges;
+        assert_eq!(edges.len(), 1, "the wire follows the renamed argument");
+        assert_eq!(edges[0].to_port, "orders");
+    }
+
+    #[test]
+    fn code_with_no_arguments_has_no_inputs() {
+        let mut doc = Document::new();
+        let code = doc.add_node("python", Point::new(0.0, 0.0)).unwrap();
+        doc.set_param(&code, "code", json!("def run():\n    return 1\n"));
+        assert!(doc.graph().node(&code).unwrap().input_ports().is_empty());
+        // Half-typed code keeps the ports it had.
+        doc.set_param(&code, "code", json!("def run(a, b):\n    return a\n"));
+        doc.set_param(&code, "code", json!("def ru"));
+        assert_eq!(doc.graph().node(&code).unwrap().input_ports().len(), 2);
     }
 }

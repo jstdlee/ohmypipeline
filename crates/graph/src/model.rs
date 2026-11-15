@@ -1036,29 +1036,79 @@ pub fn empty_mapping() -> Value {
 
 /// Argument names of `def run(...)`. Empty when the source has no such function.
 pub fn python_arg_names(code: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in code.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("def run(") else {
-            continue;
-        };
-        let Some(args) = rest.split(')').next() else {
-            continue;
-        };
-        names.clear();
-        for arg in args.split(',') {
-            let arg = arg.trim();
-            if arg.is_empty() {
-                continue;
+    python_signature(code).unwrap_or_default()
+}
+
+/// The argument names of `def run(...)` (or `async def run(...)`).
+///
+/// `None` means there is no complete `def run(...)` yet, for example while
+/// the user is typing. `Some(vec![])` is a real function with no arguments.
+/// The signature may span lines and carry nested types or defaults such as
+/// `Dict[str, int]` or `f(1, 2)`. `*args`, `**kwargs`, a bare `*` and `self`
+/// are not ports.
+pub fn python_signature(code: &str) -> Option<Vec<String>> {
+    let mut start = None;
+    let mut search = 0;
+    while let Some(found) = code[search..].find("def run(") {
+        let at = search + found;
+        let line_start = code[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prefix = code[line_start..at].trim();
+        if prefix.is_empty() || prefix == "async" {
+            start = Some(at + "def run(".len());
+        }
+        search = at + 1;
+    }
+    let start = start?;
+    let mut depth = 0i32;
+    let mut end = None;
+    let mut quote: Option<char> = None;
+    for (offset, ch) in code[start..].char_indices() {
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
             }
-            let name = arg.split(':').next().unwrap_or(arg).trim();
-            let name = name.split('=').next().unwrap_or(name).trim();
-            if !name.is_empty() && name != "self" {
-                names.push(name.to_string());
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth > 0 => depth -= 1,
+            ')' => {
+                end = Some(start + offset);
+                break;
             }
+            _ => {}
         }
     }
-    names
+    let args = &code[start..end?];
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in args.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+    }
+    parts.push(current);
+    let mut names = Vec::new();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() || part.starts_with('*') || part == "/" {
+            continue;
+        }
+        let name = part.split([':', '=']).next().unwrap_or(part).trim();
+        if !name.is_empty() && name != "self" {
+            names.push(name.to_string());
+        }
+    }
+    Some(names)
 }
 
 #[cfg(test)]
@@ -1104,5 +1154,29 @@ mod column_summary_tests {
         cast.params.insert("column".into(), json!("qty"));
         cast.params.insert("dtype".into(), json!("int"));
         assert_eq!(cast.summary(), "qty → int");
+    }
+}
+
+#[cfg(test)]
+mod python_signature_tests {
+    use super::*;
+
+    #[test]
+    fn a_signature_can_span_lines_and_carry_nested_types() {
+        let code = "import pandas as pd\n\nasync def run(\n    frame: Dict[str, int],\n    limit=f(1, 2),\n    *rest,\n    **extra,\n):\n    return frame\n";
+        assert_eq!(
+            python_signature(code),
+            Some(vec!["frame".to_string(), "limit".to_string()])
+        );
+    }
+
+    #[test]
+    fn no_arguments_and_no_function_differ() {
+        assert_eq!(
+            python_signature("def run():\n    return 1\n"),
+            Some(Vec::new())
+        );
+        assert_eq!(python_signature("def run(\n"), None);
+        assert_eq!(python_signature("x = 1\n"), None);
     }
 }
