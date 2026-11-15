@@ -4933,6 +4933,12 @@ impl InspectorPanel {
                 node_id,
                 &session.columns,
                 &session.frames,
+                session
+                    .canvas
+                    .read(cx)
+                    .editor()
+                    .path()
+                    .and_then(|path| path.parent()),
             )
         });
         let sample = self
@@ -5102,6 +5108,13 @@ impl Render for InspectorPanel {
             &node.id,
             &self.session.read(cx).columns,
             &self.session.read(cx).frames,
+            self.session
+                .read(cx)
+                .canvas
+                .read(cx)
+                .editor()
+                .path()
+                .and_then(|path| path.parent()),
         );
         let def = node.def();
         let mark = node.param_str("mark");
@@ -5665,6 +5678,7 @@ fn column_choices(
     node: &str,
     preview: &[String],
     frames: &BTreeMap<String, CachedFrame>,
+    base: Option<&std::path::Path>,
 ) -> Vec<String> {
     let feature = graph
         .node(node)
@@ -5680,7 +5694,9 @@ fn column_choices(
     {
         return columns;
     }
-    if matches!(feature, "chart" | "preview_table") && !preview.is_empty() {
+    // A table node's own reply is its input. A chart's reply is reduced
+    // (bins, sums per x), so a chart never offers its own columns.
+    if feature == "preview_table" && !preview.is_empty() {
         return preview.to_vec();
     }
     if let Ok(order) = ancestors(graph, node) {
@@ -5698,13 +5714,25 @@ fn column_choices(
             let header = reader.param_i64("header_row").unwrap_or(0).max(0) as usize;
             let path = reader.param_str("path");
             if let Ok(headers) =
-                graph::csv_headers_after(std::path::Path::new(&path), skip.saturating_add(header))
+                graph::csv_headers_after(&resolve_path(base, &path), skip.saturating_add(header))
             {
                 return headers;
             }
         }
     }
+    if feature == "chart" {
+        return Vec::new();
+    }
     preview.to_vec()
+}
+
+/// A reader path as the worker sees it: relative to the pipeline file.
+fn resolve_path(base: Option<&std::path::Path>, path: &str) -> PathBuf {
+    let candidate = PathBuf::from(path);
+    match base {
+        Some(base) if candidate.is_relative() => base.join(candidate),
+        _ => candidate,
+    }
 }
 
 fn output_views(graph: &graph::Graph, ran: &str) -> Vec<String> {
@@ -5714,6 +5742,11 @@ fn output_views(graph: &graph::Graph, ran: &str) -> Vec<String> {
             .is_some_and(|node| node.feature == "chart" || node.feature == "preview_table")
     };
     let mut ids = Vec::new();
+    // A chart's reply is reduced for that chart (bins, sums per its x), so
+    // it is never shared with sibling outputs.
+    if graph.node(ran).is_some_and(|node| node.feature == "chart") {
+        return vec![ran.to_string()];
+    }
     if output(ran) {
         ids.push(ran.to_string());
         let parents: Vec<String> = graph

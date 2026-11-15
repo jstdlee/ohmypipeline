@@ -195,6 +195,16 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
             if not incoming:
                 raise NodeError(node_id, "chart has no input")
             result = input_value(values, incoming[0])
+            # Reduce in pandas, so a large input reaches the window as a few
+            # rows: histogram bins, or sums per x.
+            from pipeline.chart import chart_frame
+            from pipeline.vars import VarError, substitute_node
+
+            try:
+                chart_node, _ = substitute_node(node, variables)
+            except VarError as exc:
+                raise NodeError(node_id, str(exc)) from exc
+            result = chart_frame(result, dict(chart_node.get("params") or {}))
         if op == "export":
             path = job.get("output")
             if not path:

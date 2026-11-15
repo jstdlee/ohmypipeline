@@ -9,6 +9,29 @@ use serde_json::Value;
 
 use graph::{Anchor, cell_text};
 
+/// A tick value in few characters: 346114 is 346k, 1250000 is 1.25M, and
+/// small values keep at most two decimals.
+pub fn compact_number(value: f64) -> String {
+    let abs = value.abs();
+    let (scaled, suffix) = if abs >= 1e9 {
+        (value / 1e9, "B")
+    } else if abs >= 1e6 {
+        (value / 1e6, "M")
+    } else if abs >= 1e4 {
+        (value / 1e3, "k")
+    } else {
+        (value, "")
+    };
+    // Whole numbers and values of 100 or more need no decimals.
+    let text = if (scaled - scaled.round()).abs() < 1e-9 || scaled.abs() >= 100.0 {
+        format!("{scaled:.0}")
+    } else {
+        let text = format!("{scaled:.2}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    format!("{text}{suffix}")
+}
+
 /// Series colors for charts: the first five slots of a categorical palette
 /// checked for color-blind separation, stepped for the light or dark
 /// surface. Hues go in this fixed order, so a series keeps its color.
@@ -157,6 +180,19 @@ pub fn points_for_node(
         .collect();
     let mark = node.param_str("mark");
     let bins = node.param_i64("bins").unwrap_or(10).clamp(1, 200) as usize;
+    // The worker bins a histogram over every row and sends `bin` and
+    // `count`. Draw those bins as they are.
+    if mark == "histogram" && columns == ["bin", "count"] {
+        let points = points_from(columns, rows, "bin", "count", "")?
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut point)| {
+                point.index = index;
+                point
+            })
+            .collect();
+        return Ok((points, None));
+    }
     let points = points_for_encodings(
         columns,
         rows,
@@ -342,12 +378,24 @@ pub fn feature_chart(
         let legend = series_legend(&names, &colors, foreground);
         let names_for_fill = names.clone();
         let prefix = id_prefix.to_string();
+        let band_total = {
+            let mut seen: Vec<&str> = Vec::new();
+            for point in &points {
+                if !seen.contains(&point.x.as_str()) {
+                    seen.push(point.x.as_str());
+                }
+            }
+            seen.len()
+        };
         let bars = BarChart::new(points)
             .id(SharedString::from(format!("{prefix}-bars")))
             .band(|point: &PlotPoint| point.x.clone())
             .value(|point: &PlotPoint| point.y)
             .value_axis(true)
             .value_tick_count(4)
+            .value_tick_format(compact_number)
+            // Many bins would print their labels on top of each other.
+            .when(band_total > 8, |bars| bars.band_tick_count(6))
             .grid(true)
             .padding_inner(0.32)
             .corner_radii(Corners::all(px(3.0)))
@@ -394,6 +442,7 @@ pub fn feature_chart(
         let color = colors[index % colors.len()];
         let prefix = id_prefix.to_string();
         let series_name = name.clone();
+        let x_total = rows.len();
         let line = LineChart::new(rows)
             .id(SharedString::from(format!("{prefix}-line-{index}")))
             .x(|point: &PlotPoint| point.x.clone())
@@ -402,6 +451,8 @@ pub fn feature_chart(
             .x_axis(true)
             .y_axis(true)
             .y_tick_count(4)
+            .y_tick_format(compact_number)
+            .when(x_total > 8, |line| line.x_tick_count(6))
             .grid(index == 0)
             // Straight segments: a smoothed curve invents values between
             // categories and overshoots the real points.
@@ -563,6 +614,34 @@ fn swatch(name: &str, color: Hsla, foreground: Hsla) -> gpui_kit::Div {
 #[cfg(test)]
 mod shape_tests {
     use super::*;
+
+    #[test]
+    fn ticks_are_short() {
+        assert_eq!(compact_number(346114.0), "346k");
+        assert_eq!(compact_number(230742.7), "231k");
+        assert_eq!(compact_number(1_250_000.0), "1.25M");
+        assert_eq!(compact_number(2.5), "2.5");
+        assert_eq!(compact_number(0.0), "0");
+        assert_eq!(compact_number(9999.0), "9999");
+        assert_eq!(compact_number(-12_000.0), "-12k");
+    }
+
+    #[test]
+    fn worker_bins_are_drawn_as_they_are() {
+        let mut node = graph::Node::new("n1".to_string(), "chart", graph::Point::new(0.0, 0.0));
+        node.params
+            .insert("mark".into(), serde_json::json!("histogram"));
+        node.params.insert("y".into(), serde_json::json!("miles"));
+        let columns = vec!["bin".to_string(), "count".to_string()];
+        let rows = vec![
+            vec![serde_json::json!("0–5"), serde_json::json!(700_000)],
+            vec![serde_json::json!("5–10"), serde_json::json!(273_573)],
+        ];
+        let (points, _) = points_for_node(&columns, &rows, &node).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].x, "0–5");
+        assert_eq!(points[1].y, 273_573.0);
+    }
 
     fn point(x: &str, y: f32, series: &str) -> PlotPoint {
         PlotPoint {

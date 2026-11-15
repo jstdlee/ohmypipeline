@@ -5,3 +5,4 @@ __pycache__/
 *.pp.recovery
 .DS_Store
 worker/tests/_tmp/
+.data/

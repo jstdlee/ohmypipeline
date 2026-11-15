@@ -3357,11 +3357,11 @@ impl Render for CanvasModel {
                     this.zoom_by(1.25, cx);
                 } else if platform && key == "-" {
                     this.zoom_by(0.8, cx);
-                } else if shift && !platform && (key == "1" || key == "!") {
+                } else if !platform && (key == "!" || (shift && key == "1")) {
                     this.fit_all(cx);
-                } else if shift && !platform && (key == "2" || key == "@") {
+                } else if !platform && (key == "@" || (shift && key == "2")) {
                     this.fit(cx);
-                } else if shift && !platform && (key == "0" || key == ")") {
+                } else if !platform && (key == ")" || (shift && key == "0")) {
                     this.reset_zoom(cx);
                 } else if platform && key == "c" {
                     this.copy_selection();
