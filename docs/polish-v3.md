@@ -20,6 +20,35 @@ Every commit passes `cargo fmt --all --check`, `cargo clippy --workspace --all-t
 | Charts | Blank below zoom 0.55. Histogram not binned. Repeated x overdrawn. One blue for all series. Title on the marks. Card and tab disagreed. | Output bodies at the compact level. `shape_for_mark` bins and sums. Validated categorical palette. Top strip for labels. One function for card and tab. | 2 shape tests, 2 domain tests, `charts-on-canvas.png` |
 | Code node | One-line parser. Empty args kept old ports. A rename dropped the wire. | `python_signature` scans to the matching parenthesis. A rename keeps type and wire. | 4 graph tests |
 
+## Round 2: interaction bugs, tldraw behavior, 1M rows
+
+| Area | Problem found | Fix | Proof |
+| --- | --- | --- | --- |
+| Text fields | Backspace, Delete, Ctrl+Z, Ctrl+D and Ctrl+0 were window-wide bindings, so Backspace in a field deleted the selected node. | Bound to the `Canvas` key context only. | `input-backspace.png` |
+| Stuck drag | Selecting a chart switched to the Chart tab during the click; the release was lost and the card kept following the pointer. | No tab switch on select (double-click opens the Chart tab). `on_mouse_up_out` ends a drag; a move with no button held cancels a lost one. | `delete-selectall-dragout.png` |
+| Selection | Selected cards used `theme.primary`, nearly black, so selection was hard to see. | tldraw blue ring and marquee; one box with corner handles for a multi-selection. | same |
+| Keys | Copy, paste, group and align checked the Super key, so Ctrl did nothing on Linux. | Ctrl or Cmd. Added Ctrl+A, Shift+1, Shift+2, Shift+0, Ctrl+= and Ctrl+-, and Escape. | window check |
+| Camera | Every pan or zoom marked the file changed and cancelled a running preview. | The camera is view state: quiet, no edit event. | window check |
+| FPS | None. | Frames drawn in the last second, top right; "idle" when still. | screenshots |
+| Legend | Drag only. | Presets in the Chart tab: top right, top, bottom, left, right, hidden. Saved as `Placed.hidden` (old files load). | 2 graph tests, `legend-presets.png` |
+| Large data | A chart drew the table window (500 rows in full mode) and refused large inputs. | The worker reduces chart input: histogram bins over the 0.5–99.5 percentile range with outlier end bins; sums per x for bar, line, area, pie. | 5 worker tests, `taxi-*-1m.png` |
+
+### 1M-row check
+
+`scripts/taxi-1m.sh` runs `examples/taxi.pp` over 1,000,000 NYC yellow taxi trips (January 2024). Full-mode times on this machine:
+
+| Sink | What it does | Rows out | Time |
+| --- | --- | --- | --- |
+| n6 | query, assign, group by, sort, bar chart | 4 | 0.30 s |
+| n9 | hour of pickup, group by, line chart | 24 | 0.42 s |
+| n10 | histogram of trip distance | 22 bins | 0.34 s (was 3.2 s and 973,573 rows) |
+| n11 | value counts | 4 | 0.27 s |
+| n12 | describe | 8 | 0.47 s |
+| n16 | select, rename, cast, write CSV | 1,000,000 | 1.70 s |
+| n18 | Parquet reader, group by | 2 | 0.26 s |
+
+Results match plain pandas: 973,573 paid trips, and the same count per payment type.
+
 ## Left for the next round
 
 - `merge` and `concat` have `can_add_input`, but no button calls `Document::add_input`.
@@ -28,6 +57,8 @@ Every commit passes `cargo fmt --all --check`, `cargo clippy --workspace --all-t
 - The code node's inspector edits (rename, type) do not rewrite the code.
 - A pie with more than five slices repeats colors. Fold extra slices into "Other".
 - `CanvasEvent::FocusInspector` is still a no-op.
+- Scatter still sends raw points and stops at 20,000. A sample option would let it draw large data.
+- Equal-width bins only; no log scale yet.
 - Legend click to hide a series is not built.
 
 ## Build on a machine without the dev packages
