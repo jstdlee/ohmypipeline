@@ -31,10 +31,10 @@ pub use geom::{
     Camera, GRID_PX, Point, Rect, SNAP_RADIUS_PX, fit_camera, point_in_rect, snap_grid, zoom_toward,
 };
 pub use model::{
-    Anchor, DockSizes, Edge, Frame, Graph, HEADER_PAIRS, Mark, MarkKind, Node, Placed, PortRecord,
-    Presentation, VarKind, Variable, ancestors, bounds_of, dependency_key, descendants,
-    duplicate_headers, empty_mapping, frame_members, header_pairs, python_arg_names,
-    python_signature, run_fingerprint, sinks,
+    Anchor, DockSizes, Edge, Frame, Graph, HEADER_PAIRS, LEGEND_PRESETS, Mark, MarkKind, Node,
+    Placed, PortRecord, Presentation, VarKind, Variable, ancestors, bounds_of, dependency_key,
+    descendants, duplicate_headers, empty_mapping, frame_members, header_pairs, legend_preset,
+    legend_preset_name, python_arg_names, python_signature, run_fingerprint, sinks,
 };
 pub use protocol::{
     CHART_POINT_CAP, CellText, ColumnStats, Job, JobOp, PREVIEW_ROW_CAP, Reply, RunMode,

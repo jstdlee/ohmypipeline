@@ -66,6 +66,11 @@ pub enum CanvasEvent {
     Edited,
     SelectionChanged,
     FocusInspector,
+    /// A card was double-clicked: show what it produces (a chart opens the
+    /// Chart tab).
+    OpenNode {
+        id: String,
+    },
     /// Open the node search popover. `from` is set when a drag left an output
     /// port, `to` when it ended on an input side; `at` is the canvas point of
     /// the drop and `screen` its window position.
@@ -146,8 +151,6 @@ struct CameraAnim {
     from: Camera,
     to: Camera,
     started: Instant,
-    /// Opening a document frames the graph without marking it dirty.
-    quiet: bool,
 }
 
 #[derive(Clone)]
@@ -342,10 +345,25 @@ pub struct CanvasModel {
     label_hover: Option<(String, bool)>,
     /// Plot box and label sizes, filled while the card paints.
     chart_metrics: Rc<RefCell<BTreeMap<String, ChartMetric>>>,
+    /// When the canvas drew, over the last second, for the FPS readout.
+    frame_times: std::collections::VecDeque<Instant>,
 }
 
 impl CanvasModel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // The FPS readout counts frames the canvas drew. Twice a second this
+        // redraw keeps it current when nothing else moves.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let label_input = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
         cx.subscribe(
             &label_input,
@@ -402,6 +420,7 @@ impl CanvasModel {
             label_drag: None,
             label_hover: None,
             chart_metrics: Rc::new(RefCell::new(BTreeMap::new())),
+            frame_times: std::collections::VecDeque::new(),
         }
         .with_focus(window)
     }
@@ -548,7 +567,7 @@ impl CanvasModel {
             self.settle = None;
             self.badge_fade.clear();
             if let Some(anim) = self.camera_anim.take() {
-                self.place_camera(anim.to, anim.quiet);
+                self.place_camera(anim.to);
             }
         }
         cx.notify();
@@ -622,12 +641,11 @@ impl CanvasModel {
         };
         let center = Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
         self.camera_anim = None;
-        self.editor.set_camera(Camera {
+        self.editor.set_camera_quiet(Camera {
             zoom,
             x: bounds.size.width.as_f32() * 0.5 - center.x * zoom,
             y: bounds.size.height.as_f32() * 0.5 - center.y * zoom,
         });
-        cx.emit(CanvasEvent::Edited);
         cx.notify();
     }
 
@@ -1009,19 +1027,38 @@ impl CanvasModel {
     }
 
     pub fn fit_all(&mut self, cx: &mut Context<Self>) {
-        self.fit_ids(false, false, cx);
+        self.fit_ids(false, cx);
     }
 
     /// Frame the graph the way an open does: no dirty mark.
     pub fn fit_all_quiet(&mut self, cx: &mut Context<Self>) {
-        self.fit_ids(false, true, cx);
+        self.fit_ids(false, cx);
     }
 
     pub fn fit(&mut self, cx: &mut Context<Self>) {
-        self.fit_ids(true, false, cx);
+        self.fit_ids(true, cx);
     }
 
-    fn fit_ids(&mut self, selection_only: bool, quiet: bool, cx: &mut Context<Self>) {
+    /// Select every node (tldraw Ctrl+A).
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection = self
+            .editor
+            .graph()
+            .nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .collect();
+        cx.emit(CanvasEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    /// Zoom to 100 % around the viewport center (tldraw Shift+0).
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        let zoom = self.editor.graph().camera.zoom.max(0.05);
+        self.zoom_by(1.0 / zoom, cx);
+    }
+
+    fn fit_ids(&mut self, selection_only: bool, cx: &mut Context<Self>) {
         let bounds = self
             .viewport
             .borrow()
@@ -1043,7 +1080,7 @@ impl CanvasModel {
         let Some(rect) = graph::bounds_of(self.editor.graph(), &ids, card_height) else {
             return;
         };
-        self.animate_camera(graph::fit_camera(w, h, rect, 72.0), quiet, cx);
+        self.animate_camera(graph::fit_camera(w, h, rect, 72.0), cx);
     }
 
     pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
@@ -1057,8 +1094,7 @@ impl CanvasModel {
             Point::new(center.x.as_f32(), center.y.as_f32()),
             factor,
         );
-        self.editor.set_camera(camera);
-        cx.emit(CanvasEvent::Edited);
+        self.editor.set_camera_quiet(camera);
         cx.notify();
     }
 
@@ -1266,7 +1302,7 @@ impl CanvasModel {
         if let Some((w, h)) = view {
             let rect = graph::bounds_of(self.editor.graph(), &ids, card_height);
             if let Some(rect) = rect {
-                self.animate_camera(graph::fit_camera(w, h, rect, 72.0), false, cx);
+                self.animate_camera(graph::fit_camera(w, h, rect, 72.0), cx);
             }
         }
         self.changed(cx);
@@ -1337,11 +1373,10 @@ impl CanvasModel {
             zoom,
         };
         if animate {
-            self.animate_camera(camera, false, cx);
+            self.animate_camera(camera, cx);
         } else {
             self.camera_anim = None;
-            self.editor.set_camera(camera);
-            cx.emit(CanvasEvent::Edited);
+            self.editor.set_camera_quiet(camera);
             cx.notify();
         }
     }
@@ -1705,7 +1740,7 @@ impl CanvasModel {
                 self.selection = vec![id.to_string()];
                 cx.emit(CanvasEvent::SelectionChanged);
             }
-            cx.emit(CanvasEvent::FocusInspector);
+            cx.emit(CanvasEvent::OpenNode { id: id.to_string() });
             cx.notify();
             return;
         }
@@ -1884,7 +1919,25 @@ impl CanvasModel {
         self.changed(cx);
     }
 
+    /// Drop a drag whose button was released where the canvas could not see
+    /// it (another tab, a panel, outside the window). The open gesture is
+    /// cancelled, so cards go back to where the drag started.
+    fn abort_drag(&mut self, cx: &mut Context<Self>) {
+        self.drag = None;
+        self.label_drag = None;
+        self.insert_hint = None;
+        self.minimap_drag = false;
+        self.editor.cancel_gesture();
+        self.status.clear();
+        cx.notify();
+    }
+
     fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // A move with no button held means the release never reached us.
+        if event.pressed_button.is_none() && (self.drag.is_some() || self.label_drag.is_some()) {
+            self.abort_drag(cx);
+            return;
+        }
         if self.label_drag.is_some() {
             self.move_chart_label(event.position);
             cx.notify();
@@ -1902,13 +1955,12 @@ impl CanvasModel {
                 let dx = local.x.as_f32() - last.x.as_f32();
                 let dy = local.y.as_f32() - last.y.as_f32();
                 let camera = self.editor.graph().camera;
-                self.editor.set_camera(Camera {
+                self.editor.set_camera_quiet(Camera {
                     x: camera.x + dx,
                     y: camera.y + dy,
                     zoom: camera.zoom,
                 });
                 *last = local;
-                cx.emit(CanvasEvent::Edited);
             }
             Drag::Move {
                 origin_local,
@@ -2603,11 +2655,11 @@ impl CanvasModel {
                 y: camera.y + dy,
                 zoom: camera.zoom,
             };
-            self.animate_camera(to, true, cx);
+            self.animate_camera(to, cx);
         }
     }
 
-    fn animate_camera(&mut self, to: Camera, quiet: bool, cx: &mut Context<Self>) {
+    fn animate_camera(&mut self, to: Camera, cx: &mut Context<Self>) {
         let from = self.editor.graph().camera;
         if self.reduced_motion
             || ((from.x - to.x).abs() < 0.5
@@ -2615,10 +2667,8 @@ impl CanvasModel {
                 && (from.zoom - to.zoom).abs() < 0.001)
         {
             self.camera_anim = None;
-            self.place_camera(to, quiet);
-            if !quiet {
-                cx.emit(CanvasEvent::Edited);
-            }
+            // The camera is view state: moving it is not an edit.
+            self.place_camera(to);
             cx.notify();
             return;
         }
@@ -2626,17 +2676,13 @@ impl CanvasModel {
             from,
             to,
             started: Instant::now(),
-            quiet,
         });
         cx.notify();
     }
 
-    fn place_camera(&mut self, camera: Camera, quiet: bool) {
-        if quiet {
-            self.editor.set_camera_quiet(camera);
-        } else {
-            self.editor.set_camera(camera);
-        }
+    fn place_camera(&mut self, camera: Camera) {
+        // The camera is view state: it never marks the document changed.
+        self.editor.set_camera_quiet(camera);
     }
 
     fn motion_active(&self) -> bool {
@@ -2663,15 +2709,11 @@ impl CanvasModel {
         if let Some(anim) = &self.camera_anim {
             let t = (anim.started.elapsed().as_secs_f32() / motion::CAMERA.as_secs_f32())
                 .clamp(0.0, 1.0);
-            let quiet = anim.quiet;
-            self.place_camera(
-                Camera {
-                    x: motion::lerp(anim.from.x, anim.to.x, t),
-                    y: motion::lerp(anim.from.y, anim.to.y, t),
-                    zoom: motion::lerp(anim.from.zoom, anim.to.zoom, t),
-                },
-                quiet,
-            );
+            self.place_camera(Camera {
+                x: motion::lerp(anim.from.x, anim.to.x, t),
+                y: motion::lerp(anim.from.y, anim.to.y, t),
+                zoom: motion::lerp(anim.from.zoom, anim.to.zoom, t),
+            });
             if t >= 1.0 {
                 self.camera_anim = None;
             }
@@ -3087,6 +3129,16 @@ impl Focusable for CanvasModel {
 
 impl Render for CanvasModel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        self.frame_times.push_back(now);
+        while self
+            .frame_times
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > Duration::from_secs(1))
+        {
+            self.frame_times.pop_front();
+        }
+        let fps_text = fps_label(self.frame_times.len());
         if self.motion_active() && !self.frame_armed {
             self.frame_armed = true;
             let this = cx.entity().downgrade();
@@ -3107,6 +3159,7 @@ impl Render for CanvasModel {
         let theme_fg = cx.theme().foreground;
         let theme_card = cx.theme().background;
         let series_colors = crate::plot::series_palette(cx.theme().mode.is_dark());
+        let select_color = selection_blue(cx.theme().mode.is_dark());
         let theme_raised = cx.theme().secondary;
         let theme_success = cx.theme().success;
         let theme_warning = cx.theme().warning;
@@ -3120,6 +3173,7 @@ impl Render for CanvasModel {
         ];
         let radius = cx.theme().radius;
         let mono = cx.theme().mono_font_family.clone();
+        let fps_mono = mono.clone();
 
         let camera = self.editor.graph().camera;
         let nodes = self.editor.graph().nodes.clone();
@@ -3131,6 +3185,37 @@ impl Render for CanvasModel {
         let marquee = match &self.drag {
             Some(Drag::Marquee { start, current, .. }) => Some((*start, *current)),
             _ => None,
+        };
+        let selection_box = {
+            let graph = self.editor.graph();
+            let camera = graph.camera;
+            let rects: Vec<(Point, f32, f32)> = graph
+                .nodes
+                .iter()
+                .filter(|node| selection.contains(&node.id))
+                .map(layout::card_rect)
+                .collect();
+            (rects.len() >= 2).then(|| {
+                let pad = 6.0;
+                let left = rects.iter().map(|r| r.0.x).fold(f32::INFINITY, f32::min);
+                let top = rects.iter().map(|r| r.0.y).fold(f32::INFINITY, f32::min);
+                let right = rects
+                    .iter()
+                    .map(|r| r.0.x + r.1)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let bottom = rects
+                    .iter()
+                    .map(|r| r.0.y + r.2)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let a = camera.to_window(Point::new(left, top));
+                let b = camera.to_window(Point::new(right, bottom));
+                (
+                    a.x - pad,
+                    a.y - pad,
+                    b.x - a.x + pad * 2.0,
+                    b.y - a.y + pad * 2.0,
+                )
+            })
         };
         let dragging: Vec<String> = match &self.drag {
             Some(Drag::Move { nodes, .. }) => nodes.keys().cloned().collect(),
@@ -3256,20 +3341,34 @@ impl Render for CanvasModel {
                     return;
                 }
                 let key: &str = event.keystroke.key.as_ref();
-                let platform = event.keystroke.modifiers.platform;
+                // Ctrl on Linux and Windows, Cmd on macOS.
+                let platform =
+                    event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+                let shift = event.keystroke.modifiers.shift;
                 let step = if event.keystroke.modifiers.alt {
                     1.0
                 } else {
                     16.0
                 };
-                if platform && key == "c" {
+                // tldraw keys: select all, zoom, fit, reset zoom.
+                if platform && key == "a" {
+                    this.select_all(cx);
+                } else if platform && (key == "=" || key == "+") {
+                    this.zoom_by(1.25, cx);
+                } else if platform && key == "-" {
+                    this.zoom_by(0.8, cx);
+                } else if shift && !platform && (key == "1" || key == "!") {
+                    this.fit_all(cx);
+                } else if shift && !platform && (key == "2" || key == "@") {
+                    this.fit(cx);
+                } else if shift && !platform && (key == "0" || key == ")") {
+                    this.reset_zoom(cx);
+                } else if platform && key == "c" {
                     this.copy_selection();
                 } else if platform && key == "x" {
                     this.cut_selection(cx);
                 } else if platform && key == "v" {
                     this.paste(cx);
-                } else if platform && key == "d" {
-                    this.duplicate_selection(cx);
                 } else if platform && key == "]" {
                     this.reorder_selection(true, cx);
                 } else if platform && key == "[" {
@@ -3318,7 +3417,17 @@ impl Render for CanvasModel {
                     } else if key == "m" {
                         this.toggle_minimap(cx);
                     } else if key == "escape" {
+                        // tldraw: Escape drops a drag, then the selection,
+                        // and goes back to the Select tool.
                         this.cancel_edit(cx);
+                        if this.drag.is_some() {
+                            this.abort_drag(cx);
+                        } else if !this.selection.is_empty() {
+                            this.selection.clear();
+                            cx.emit(CanvasEvent::SelectionChanged);
+                        }
+                        this.tool = Tool::Select;
+                        cx.notify();
                     }
                 }
             }))
@@ -3353,6 +3462,23 @@ impl Render for CanvasModel {
                 MouseButton::Left,
                 cx.listener(|this, event, _, cx| {
                     this.mouse_up(event, cx);
+                }),
+            )
+            // A release over a panel or another tab still ends the drag.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event, _, cx| {
+                    if this.drag.is_some() || this.label_drag.is_some() {
+                        this.mouse_up(event, cx);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, event, _, cx| {
+                    if this.drag.is_some() {
+                        this.mouse_up(event, cx);
+                    }
                 }),
             )
             .on_mouse_up(
@@ -3404,18 +3530,16 @@ impl Render for CanvasModel {
                         Point::new(local.x.as_f32(), local.y.as_f32()),
                         factor,
                     );
-                    this.editor.set_camera(camera);
-                    cx.emit(CanvasEvent::Edited);
+                    this.editor.set_camera_quiet(camera);
                     cx.notify();
                 } else {
                     this.camera_anim = None;
                     let camera = this.editor.graph().camera;
-                    this.editor.set_camera(Camera {
+                    this.editor.set_camera_quiet(Camera {
                         x: camera.x - delta.x.as_f32(),
                         y: camera.y - delta.y.as_f32(),
                         zoom: camera.zoom,
                     });
-                    cx.emit(CanvasEvent::Edited);
                     cx.notify();
                 }
             }))
@@ -3548,6 +3672,7 @@ impl Render for CanvasModel {
                             self.label_hover.clone(),
                             self.chart_metrics.clone(),
                             CardPaint {
+                                select: select_color,
                                 series: series_colors,
                                 card: theme_card,
                                 raised: theme_raised,
@@ -3703,9 +3828,49 @@ impl Render for CanvasModel {
                         .w(w)
                         .h(h)
                         .border_1()
-                        .border_color(theme_primary)
-                        .bg(theme_primary.opacity(0.08)),
+                        .border_color(select_color)
+                        .bg(select_color.opacity(0.08)),
                 )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(10.0))
+                    .right(px(12.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme_bg.opacity(0.85))
+                    .text_xs()
+                    .font_family(fps_mono.clone())
+                    .text_color(theme_muted)
+                    .child(fps_text),
+            )
+            .when_some(selection_box, |this, (x, y, w, h)| {
+                // tldraw draws one box around a multi-selection, with a small
+                // handle at each corner. It only shows; it takes no input.
+                let handle = 7.0;
+                let mut layer = div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .h(px(h))
+                    .border_1()
+                    .border_color(select_color);
+                for (hx, hy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .left(px(hx - handle * 0.5 - 1.0))
+                            .top(px(hy - handle * 0.5 - 1.0))
+                            .size(px(handle))
+                            .bg(theme_bg)
+                            .border_1()
+                            .border_color(select_color),
+                    );
+                }
+                this.child(layer)
             })
             .when(
                 link.as_ref()
@@ -3928,6 +4093,8 @@ fn rects_overlap(a: graph::Rect, b: graph::Rect) -> bool {
 }
 
 struct CardPaint {
+    /// Selection outline, tldraw-style blue in both themes.
+    select: gpui_kit::Hsla,
     /// Data colors for chart marks; see [`crate::plot::series_palette`].
     series: [gpui_kit::Hsla; 5],
     card: gpui_kit::Hsla,
@@ -4465,10 +4632,10 @@ fn card_element(
         Some((from, t)) if !ring && t < 1.0 => mix_color(from, target, t),
         _ => target,
     };
-    let border_color = if matches!(badge, Badge::Error(_)) {
+    let border_color = if selected {
+        paint.select
+    } else if matches!(badge, Badge::Error(_)) {
         paint.danger
-    } else if selected {
-        paint.primary
     } else if hovered {
         paint.fg.opacity(0.28)
     } else {
@@ -4493,7 +4660,17 @@ fn card_element(
         .bg(bg)
         .border_1()
         .border_color(border_color)
-        .shadow(card_shadow(dragging, paint.fg))
+        .shadow({
+            let mut shadows = card_shadow(dragging, paint.fg);
+            if selected {
+                // A ring outside the border: the selection reads at a glance
+                // and nothing inside the card moves.
+                shadows.push(
+                    gpui_kit::BoxShadow::new(px(0.), px(0.), paint.select).spread_radius(px(1.)),
+                );
+            }
+            shadows
+        })
         .overflow_hidden()
         // An inactive branch draws its whole card dimmed.
         .when(matches!(badge, Badge::Inactive), |card| card.opacity(0.4))
@@ -4998,8 +5175,10 @@ fn chart_on_card(
         .unwrap_or_default();
     let mut legend_items = legend_entries(mark, &points, &colors);
     // One series needs no legend: the card header already names it. Pie
-    // slices are categories and keep theirs.
-    if mark != "pie" && legend_items.len() == 1 {
+    // slices are categories and keep theirs. A legend the user placed shows;
+    // a hidden one never does.
+    let placed_by_user = presentation.legend != graph::Presentation::default().legend;
+    if presentation.legend.hidden || (mark != "pie" && legend_items.len() == 1 && !placed_by_user) {
         legend_items.clear();
     }
     // A title or legend near the top gets its own strip, so it never sits on
@@ -5487,5 +5666,20 @@ fn reject_status(reason: Reject) -> String {
     match reason {
         Reject::Type => "those types do not connect".to_string(),
         other => reject_message(other, "", ""),
+    }
+}
+
+/// The selection blue tldraw uses, stepped for the light or dark canvas.
+fn selection_blue(dark: bool) -> gpui_kit::Hsla {
+    gpui_kit::rgb(if dark { 0x4c9aff } else { 0x2f80ed }).into()
+}
+
+/// The FPS readout. The idle refresh draws two frames a second, so three or
+/// fewer frames in the last second means nothing is moving.
+fn fps_label(frames_last_second: usize) -> String {
+    if frames_last_second <= 3 {
+        "idle".to_string()
+    } else {
+        format!("{frames_last_second} fps")
     }
 }

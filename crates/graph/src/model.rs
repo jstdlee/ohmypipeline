@@ -49,6 +49,48 @@ pub struct Placed {
     pub x: f32,
     pub y: f32,
     pub anchor: Anchor,
+    /// The user turned this label off. Old files load with it shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+/// Legend positions offered as one click in the Chart tab.
+pub const LEGEND_PRESETS: &[&str] = &["top-right", "top", "bottom", "left", "right", "hidden"];
+
+/// The legend placement a preset stands for, keeping any custom text.
+/// `None` for an unknown name.
+pub fn legend_preset(name: &str, current: &Placed) -> Option<Placed> {
+    let (x, y, anchor, hidden) = match name {
+        "top-right" => (1.0, 0.04, Anchor::TopEnd, false),
+        "top" => (0.5, 0.04, Anchor::Top, false),
+        "bottom" => (0.5, 0.98, Anchor::Bottom, false),
+        "left" => (0.0, 0.5, Anchor::Start, false),
+        "right" => (1.0, 0.5, Anchor::End, false),
+        "hidden" => (current.x, current.y, current.anchor, true),
+        _ => return None,
+    };
+    Some(Placed {
+        text: current.text.clone(),
+        x,
+        y,
+        anchor,
+        hidden,
+    })
+}
+
+/// The preset a placement matches, if any, for the control's highlight.
+pub fn legend_preset_name(placed: &Placed) -> Option<&'static str> {
+    if placed.hidden {
+        return Some("hidden");
+    }
+    LEGEND_PRESETS.iter().copied().find(|name| {
+        legend_preset(name, placed).is_some_and(|preset| {
+            !preset.hidden
+                && (preset.x - placed.x).abs() < 0.01
+                && (preset.y - placed.y).abs() < 0.01
+                && preset.anchor == placed.anchor
+        })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,12 +109,14 @@ impl Default for Presentation {
                 x: 0.5,
                 y: 0.04,
                 anchor: Anchor::Top,
+                hidden: false,
             },
             legend: Placed {
                 text: None,
                 x: 1.0,
                 y: 0.04,
                 anchor: Anchor::TopEnd,
+                hidden: false,
             },
             hidden_series: Vec::new(),
         }
@@ -1178,5 +1222,32 @@ mod python_signature_tests {
         );
         assert_eq!(python_signature("def run(\n"), None);
         assert_eq!(python_signature("x = 1\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod legend_tests {
+    use super::*;
+
+    #[test]
+    fn presets_move_the_legend_and_hidden_keeps_the_place() {
+        let start = Presentation::default().legend;
+        assert_eq!(legend_preset_name(&start), Some("top-right"));
+        let bottom = legend_preset("bottom", &start).unwrap();
+        assert_eq!(bottom.anchor, Anchor::Bottom);
+        assert_eq!(legend_preset_name(&bottom), Some("bottom"));
+        let hidden = legend_preset("hidden", &bottom).unwrap();
+        assert!(hidden.hidden);
+        assert_eq!((hidden.x, hidden.y), (bottom.x, bottom.y));
+        assert_eq!(legend_preset("middle", &start), None);
+    }
+
+    #[test]
+    fn an_old_file_without_hidden_shows_the_legend() {
+        let placed: Placed =
+            serde_json::from_str(r#"{"x":1.0,"y":0.04,"anchor":"top-end"}"#).unwrap();
+        assert!(!placed.hidden);
+        let back = serde_json::to_string(&placed).unwrap();
+        assert!(!back.contains("hidden"));
     }
 }

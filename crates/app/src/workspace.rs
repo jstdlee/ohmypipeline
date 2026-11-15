@@ -653,18 +653,9 @@ impl Workspace {
                 CanvasEvent::SelectionChanged => {
                     // A selection is not an edit: the preview stays valid, and
                     // only a switch of the run's own node cancels its job.
-                    let chart_selected = this
-                        .session
-                        .read(cx)
-                        .canvas
-                        .read(cx)
-                        .selected_node()
-                        .is_some_and(|node| node.feature == "chart");
-                    if chart_selected {
-                        let id =
-                            gpui_kit::component::dock::PanelId::from(chart_for_select.entity_id());
-                        dock_for_select.update(cx, |area, cx| area.select_panel(id, window, cx));
-                    }
+                    // Selecting a chart does not switch tabs: the switch hid
+                    // the canvas mid-click, so the release was lost and the
+                    // card kept moving. Double-click opens the Chart tab.
                     let selected_node = this
                         .session
                         .read(cx)
@@ -708,6 +699,22 @@ impl Workspace {
                     });
                 }
                 CanvasEvent::FocusInspector => {}
+                CanvasEvent::OpenNode { id } => {
+                    let is_chart = this
+                        .session
+                        .read(cx)
+                        .canvas
+                        .read(cx)
+                        .editor()
+                        .graph()
+                        .node(id)
+                        .is_some_and(|node| node.feature == "chart");
+                    if is_chart {
+                        let panel =
+                            gpui_kit::component::dock::PanelId::from(chart_for_select.entity_id());
+                        dock_for_select.update(cx, |area, cx| area.select_panel(panel, window, cx));
+                    }
+                }
                 CanvasEvent::NodeCommand { id, command } => {
                     this.node_command(id, command.clone(), window, cx);
                 }
@@ -3789,8 +3796,12 @@ impl Render for ChartPanel {
             .unwrap_or_else(|| node.label.clone());
         let colors = canvas::series_palette(cx.theme().mode.is_dark());
         let mut legend_items = legend_entries(&mark, &points, &colors);
-        // One series needs no legend: the title names it.
-        if mark != "pie" && legend_items.len() == 1 {
+        // One series needs no legend (the title names it), unless the user
+        // placed one. A hidden legend never shows.
+        let placed_by_user = presentation.legend != Presentation::default().legend;
+        if presentation.legend.hidden
+            || (mark != "pie" && legend_items.len() == 1 && !placed_by_user)
+        {
             legend_items.clear();
         }
         let log_note = chart_limitation(&node);
@@ -3884,12 +3895,44 @@ impl Render for ChartPanel {
                     .child(div().text_xs().text_color(theme_fg).child(name.clone())),
             );
         }
+        // One click moves the legend; a drag still places it anywhere.
+        let current_preset = graph::legend_preset_name(&presentation.legend);
+        let mut legend_control = div().flex().flex_row().items_center().gap_1().child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .mr_1()
+                .child("Legend"),
+        );
+        for preset in graph::LEGEND_PRESETS {
+            let node_id = node.id.clone();
+            let label = match *preset {
+                "top-right" => "Top right",
+                "top" => "Top",
+                "bottom" => "Bottom",
+                "left" => "Left",
+                "right" => "Right",
+                _ => "Hidden",
+            };
+            legend_control = legend_control.child(
+                Button::new(SharedString::from(format!("legend-{preset}")))
+                    .small()
+                    .compact()
+                    .when(current_preset == Some(*preset), |button| button.primary())
+                    .when(current_preset != Some(*preset), |button| button.ghost())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_legend_preset(&node_id, preset, cx);
+                    })),
+            );
+        }
         div()
             .size_full()
             .flex()
             .flex_col()
             .p_4()
             .gap_2()
+            .child(legend_control)
             .child(
                 div()
                     .id("chart-box")
@@ -4133,6 +4176,29 @@ impl ChartPanel {
     }
 
     /// Double-click on a placed element puts it back at the default spot.
+    fn apply_legend_preset(&mut self, node_id: &str, preset: &str, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            let mut next = session
+                .canvas
+                .read(cx)
+                .editor()
+                .graph()
+                .node(node_id)
+                .and_then(|node| node.presentation.clone())
+                .unwrap_or_default();
+            let Some(placed) = graph::legend_preset(preset, &next.legend) else {
+                return;
+            };
+            next.legend = placed;
+            session.canvas.update(cx, |canvas, cx| {
+                canvas.editor_mut().set_presentation(node_id, next);
+                cx.emit(canvas::CanvasEvent::Edited);
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
     fn reset_track(&mut self, track: ChartTrack, node_id: &str, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
             let mut next = session
@@ -6582,12 +6648,15 @@ pub fn run_gui(options: GuiOptions) {
                 gpui_kit::KeyBinding::new("ctrl-shift-enter", RunFull, None),
                 gpui_kit::KeyBinding::new("f7", ExecuteNode, None),
                 gpui_kit::KeyBinding::new("shift-f7", ResetNode, None),
-                gpui_kit::KeyBinding::new("ctrl-z", UndoEdit, None),
-                gpui_kit::KeyBinding::new("ctrl-shift-z", RedoEdit, None),
-                gpui_kit::KeyBinding::new("ctrl-y", RedoEdit, None),
-                gpui_kit::KeyBinding::new("backspace", DeleteSelection, None),
-                gpui_kit::KeyBinding::new("ctrl-d", DuplicateSelection, None),
-                gpui_kit::KeyBinding::new("ctrl-0", FitView, None),
+                gpui_kit::KeyBinding::new("ctrl-z", UndoEdit, Some("Canvas")),
+                gpui_kit::KeyBinding::new("ctrl-shift-z", RedoEdit, Some("Canvas")),
+                gpui_kit::KeyBinding::new("ctrl-y", RedoEdit, Some("Canvas")),
+                // Canvas-only: a focused text field keeps its own Backspace,
+                // Delete and Ctrl+Z.
+                gpui_kit::KeyBinding::new("backspace", DeleteSelection, Some("Canvas")),
+                gpui_kit::KeyBinding::new("delete", DeleteSelection, Some("Canvas")),
+                gpui_kit::KeyBinding::new("ctrl-d", DuplicateSelection, Some("Canvas")),
+                gpui_kit::KeyBinding::new("ctrl-0", FitView, Some("Canvas")),
             ]);
             let mut window_options = TitleBar::window_options();
             window_options.window_min_size = Some(gpui_kit::size(px(960.0), px(640.0)));

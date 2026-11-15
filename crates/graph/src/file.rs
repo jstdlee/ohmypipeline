@@ -256,12 +256,14 @@ mod tests {
                 x: 0.25,
                 y: 0.75,
                 anchor: crate::model::Anchor::BottomStart,
+                hidden: false,
             },
             legend: crate::model::Placed {
                 text: None,
                 x: 0.1,
                 y: 0.9,
                 anchor: crate::model::Anchor::End,
+                hidden: true,
             },
             hidden_series: vec!["qty".into()],
         };
