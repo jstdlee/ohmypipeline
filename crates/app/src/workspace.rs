@@ -60,6 +60,7 @@ actions!(
         ReduceMotion,
         ToggleTheme,
         OpenModelSettings,
+        ExportTable,
         QuitApp
     ]
 );
@@ -92,6 +93,8 @@ pub struct Session {
     pub reduced_motion: bool,
     pub worker: Worker,
     pub path_prompt: Option<PathKind>,
+    /// The file an export job is writing, while it runs.
+    pub exporting: Option<String>,
     pub assist_note: Option<String>,
     pub assist_fill: Option<(String, String, String)>,
     pub assist_rx: Option<std::sync::mpsc::Receiver<crate::assist::AssistReply>>,
@@ -127,6 +130,23 @@ pub enum PathKind {
     Open,
     SaveAs,
     ImportTemplate,
+    /// Export the previewed node's full output to a file.
+    ExportTable,
+}
+
+impl PathKind {
+    /// The prompt's title and its confirm button.
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            PathKind::Open => ("Open a pipeline (.pp)", "Open"),
+            PathKind::SaveAs => ("Save the pipeline as", "Save"),
+            PathKind::ImportTemplate => ("Import a node template (.json)", "Import"),
+            PathKind::ExportTable => (
+                "Export the full table: .csv, .tsv, .xlsx, .parquet or .json",
+                "Export",
+            ),
+        }
+    }
 }
 
 impl Session {
@@ -250,6 +270,40 @@ impl Session {
         cx.notify();
     }
 
+    /// Run `node` on the full dataset and write its output to `path`. The
+    /// table on screen stays as it is; the status line reports the file.
+    pub fn export_node(&mut self, node: String, path: String, cx: &mut Context<Self>) {
+        let (graph, base) = {
+            let canvas = self.canvas.read(cx);
+            let graph = canvas.editor().graph().clone();
+            let base = canvas
+                .editor()
+                .path()
+                .and_then(|path| path.parent().map(|path| path.display().to_string()));
+            (graph, base)
+        };
+        let generation = self.generation.wrapping_add(1);
+        let job = Job {
+            generation,
+            mode: RunMode::Full,
+            graph,
+            node,
+            base_dir: base,
+            inputs: BTreeMap::new(),
+            op: JobOp::Export,
+            output: Some(path.clone()),
+            window: Some(0),
+            stats: false,
+            nodes: Vec::new(),
+            overrides: BTreeMap::new(),
+        };
+        self.generation = generation;
+        self.exporting = Some(path.clone());
+        self.status = format!("exporting to {path}");
+        self.worker.submit(job);
+        cx.notify();
+    }
+
     /// Preview the frame one wire carries: a job for the wire's source node
     /// with per-column stats. The panel title names the wire's two ends.
     pub fn preview_wire(&mut self, edge_id: &str, cx: &mut Context<Self>) {
@@ -348,6 +402,19 @@ impl Session {
             return;
         }
         match result {
+            Ok(reply) if op == JobOp::Export => {
+                let path = self.exporting.take().unwrap_or_default();
+                self.status = match reply.error {
+                    Some(error) => format!("export failed: {}", error.message),
+                    None => format!("exported {} rows to {path}", reply.n),
+                };
+                cx.notify();
+            }
+            Err(err) if op == JobOp::Export => {
+                self.exporting = None;
+                self.status = format!("export failed: {err}");
+                cx.notify();
+            }
             Ok(reply) if op == JobOp::Reset => {
                 // A reset reply carries no payload. The cached outputs are
                 // already gone; only an error would be worth surfacing.
@@ -394,7 +461,8 @@ impl Session {
                     let rows_written = self.n;
                     let graph2 = self.canvas.read(cx).editor().graph().clone();
                     let ids = output_views(&graph2, &node_id);
-                    let wrote = writer_note(&graph2, &node_id, rows_written);
+                    let wrote =
+                        writer_note(&graph2, &node_id, rows_written, reply.written.as_deref());
                     self.frames.insert(node_id.clone(), cached.clone());
                     for id in &ids {
                         self.frames.insert(id.clone(), cached.clone());
@@ -505,6 +573,7 @@ impl Workspace {
             reduced_motion: reduced,
             worker,
             path_prompt: None,
+            exporting: None,
             assist_note: None,
             assist_fill: None,
             assist_rx: None,
@@ -1078,6 +1147,48 @@ impl Workspace {
         });
     }
 
+    /// Ask where to export the previewed node, suggesting a CSV named after
+    /// it beside the pipeline file.
+    fn prompt_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (node, dir) = {
+            let session = self.session.read(cx);
+            let canvas = session.canvas.read(cx);
+            let label = session
+                .ran_node
+                .as_ref()
+                .and_then(|id| canvas.editor().graph().node(id))
+                .map(|node| node.label.clone())
+                .unwrap_or_else(|| "table".into());
+            let dir = canvas
+                .editor()
+                .path()
+                .and_then(|path| path.parent().map(PathBuf::from))
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            (label, dir)
+        };
+        let stem: String = node
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let suggested = dir.join(format!("{stem}.csv")).display().to_string();
+        self.path_input
+            .update(cx, |input, cx| input.set_value(suggested, window, cx));
+        self.session.update(cx, |session, cx| {
+            session.path_prompt = Some(PathKind::ExportTable);
+            cx.notify();
+        });
+        // The field is drawn from the next frame on; focus it then.
+        let handle = self.path_input.read(cx).focus_handle(cx);
+        window.on_next_frame(move |window, cx| window.focus(&handle, cx));
+    }
+
     fn confirm_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.path_input.read(cx).value().to_string();
         let kind = self.session.read(cx).path_prompt.is_some();
@@ -1086,6 +1197,20 @@ impl Workspace {
         }
         let path = PathBuf::from(text);
         let kind = self.session.read(cx).path_prompt;
+        if matches!(kind, Some(PathKind::ExportTable)) {
+            let node = self.session.read(cx).ran_node.clone();
+            self.session.update(cx, |session, cx| {
+                session.path_prompt = None;
+                match node {
+                    Some(node) => session.export_node(node, path.display().to_string(), cx),
+                    None => {
+                        session.status = "run a preview first, then export".into();
+                        cx.notify();
+                    }
+                }
+            });
+            return;
+        }
         if matches!(kind, Some(PathKind::ImportTemplate)) {
             let result = import_template(&path);
             self.session.update(cx, |session, cx| {
@@ -1167,6 +1292,12 @@ impl Render for Workspace {
             )
         };
 
+        let (prompt_title, prompt_button) = self
+            .session
+            .read(cx)
+            .path_prompt
+            .map(PathKind::labels)
+            .unwrap_or(("Path", "Open"));
         div()
             .id("workspace")
             .track_focus(&self.focus)
@@ -1174,6 +1305,7 @@ impl Render for Workspace {
                 cx.listener(|this, _: &RunPreview, win, cx| this.run(RunMode::Preview, win, cx)),
             )
             .on_action(cx.listener(|this, _: &RunFull, win, cx| this.run(RunMode::Full, win, cx)))
+            .on_action(cx.listener(|this, _: &ExportTable, win, cx| this.prompt_export(win, cx)))
             .on_action(
                 cx.listener(|this, _: &ExecuteNode, win, cx| this.run(RunMode::Preview, win, cx)),
             )
@@ -1333,16 +1465,47 @@ impl Render for Workspace {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child("Path")
+                        .capture_key_down(cx.listener(
+                            |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                                match event.keystroke.key.as_ref() {
+                                    "enter" => {
+                                        this.confirm_path(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "escape" => {
+                                        this.session.update(cx, |session, cx| {
+                                            session.path_prompt = None;
+                                            cx.notify();
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            },
+                        ))
+                        .child(div().text_sm().child(prompt_title))
                         .child(Input::new(&self.path_input))
                         .child(
-                            Button::new("confirm-path")
-                                .primary()
-                                .label("Open")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.confirm_path(window, cx)
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap_2()
+                                .child(Button::new("cancel-path").ghost().label("Cancel").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.session.update(cx, |session, cx| {
+                                            session.path_prompt = None;
+                                            cx.notify();
+                                        });
                                     }),
+                                ))
+                                .child(
+                                    Button::new("confirm-path")
+                                        .primary()
+                                        .label(prompt_button)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_path(window, cx)
+                                        })),
                                 ),
                         ),
                 )
@@ -5624,7 +5787,7 @@ fn not_configured_reason(graph: &graph::Graph, id: &str) -> Option<String> {
     None
 }
 
-fn writer_note(graph: &graph::Graph, id: &str, rows: u64) -> Option<String> {
+fn writer_note(graph: &graph::Graph, id: &str, rows: u64, written: Option<&str>) -> Option<String> {
     let node = graph.node(id)?;
     if !matches!(
         node.feature.as_str(),
@@ -5638,7 +5801,15 @@ fn writer_note(graph: &graph::Graph, id: &str, rows: u64) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or(path);
-    Some(format!("Wrote {rows} rows to {name}"))
+    if written.is_some() {
+        Some(format!("Wrote {rows} rows to {name}"))
+    } else {
+        // A preview never writes: say so, so the card never claims a file
+        // that is not on disk.
+        Some(format!(
+            "Preview: {name} not written. Run Full dataset to write it."
+        ))
+    }
 }
 
 fn field_label(name: &str) -> String {
@@ -5842,6 +6013,9 @@ impl PreviewPanel {
                     dtypes: Vec::new(),
                     rows: Vec::new(),
                     index: Vec::new(),
+                    order: Vec::new(),
+                    search: String::new(),
+                    sort: None,
                 },
                 window,
                 cx,
@@ -5868,19 +6042,17 @@ impl PreviewPanel {
             let search = session.search.to_lowercase();
             table_for_sub.update(cx, |table, cx| {
                 let delegate = table.delegate_mut();
+                // A new frame drops the sort; the same frame keeps it while
+                // only the search changes.
+                if delegate.columns != columns || delegate.rows.len() != rows.len() {
+                    delegate.sort = None;
+                }
                 delegate.columns = columns;
                 delegate.dtypes = dtypes;
                 delegate.index = index;
-                delegate.rows = if search.is_empty() {
-                    rows
-                } else {
-                    rows.into_iter()
-                        .filter(|row| {
-                            row.iter()
-                                .any(|cell| cell_text(cell).to_lowercase().contains(&search))
-                        })
-                        .collect()
-                };
+                delegate.rows = rows;
+                delegate.search = search;
+                delegate.reorder();
                 table.refresh(cx);
             });
             cx.notify();
@@ -5927,6 +6099,15 @@ impl Render for PreviewPanel {
         let has_stats = self.session.read(cx).stats.is_some();
         let stats = self.session.read(cx).stats.clone();
         let session = self.session.clone();
+        let search_text = self.search.read(cx).value().to_string();
+        let searching = !search_text.trim().is_empty();
+        let (columns, sorted) = {
+            let delegate = self.table.read(cx).delegate();
+            let sorted = delegate
+                .sort
+                .and_then(|(ix, desc)| delegate.columns.get(ix).map(|name| (name.clone(), desc)));
+            (delegate.columns.clone(), sorted)
+        };
         let tabs = {
             let session = session.clone();
             gpui_kit::component::tab::TabBar::new("preview-tabs")
@@ -5979,27 +6160,81 @@ impl Render for PreviewPanel {
                     .flex_row()
                     .gap_2()
                     .items_center()
-                    .child(Input::new(&self.search).small())
-                    .when(!self.search.read(cx).value().is_empty(), |row| {
-                        let search = self.search.clone();
+                    .child(div().flex_1().min_w(px(0.)).child(Input::new(&self.search).small()))
+                    .when(searching && has_rows, |row| {
+                        let session = session.clone();
+                        let columns = columns.clone();
+                        let query = search_text.clone();
                         row.child(
                             Button::new("add-search")
                                 .small()
                                 .ghost()
-                                .label("Add as query")
+                                .label("Keep matching rows")
+                                .tooltip("Add a Query node that keeps the rows this search shows")
                                 .on_click(move |_, _, cx| {
-                                    let expr = search.read(cx).value().to_string();
-                                    if expr.is_empty() {
+                                    let Some(expr) =
+                                        crate::table_view::search_query(&columns, &query)
+                                    else {
                                         return;
-                                    }
+                                    };
                                     session.update(cx, |session, cx| {
-                                        session.search = expr.clone();
                                         session.canvas.update(cx, |canvas, cx| {
                                             if let Some(id) = canvas.add_feature("query", cx) {
                                                 canvas.set_param(&id, "expr", json!(expr), cx);
                                             }
                                         });
                                     });
+                                }),
+                        )
+                    })
+                    .when_some(sorted.clone(), |row, (by, descending)| {
+                        let session = session.clone();
+                        row.child(
+                            Button::new("add-sort")
+                                .small()
+                                .ghost()
+                                .label("Add sort node")
+                                .tooltip("Add a Sort node with this column and direction")
+                                .on_click(move |_, _, cx| {
+                                    let by = by.clone();
+                                    session.update(cx, |session, cx| {
+                                        session.canvas.update(cx, |canvas, cx| {
+                                            if let Some(id) = canvas.add_feature("sort_values", cx) {
+                                                canvas.set_param(&id, "by", json!(by), cx);
+                                                canvas.set_param(&id, "ascending", json!(!descending), cx);
+                                            }
+                                        });
+                                    });
+                                }),
+                        )
+                    })
+                    .when(has_rows, |row| {
+                        let table = self.table.clone();
+                        let session = session.clone();
+                        row.child(
+                            Button::new("copy-table")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Copy)
+                                .tooltip("Copy the rows shown, as tab-separated text")
+                                .on_click(move |_, _, cx| {
+                                    let text = table.read(cx).delegate().shown_tsv();
+                                    let count = table.read(cx).delegate().order.len();
+                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                                    session.update(cx, |session, cx| {
+                                        session.status = format!("copied {count} rows");
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("export-table")
+                                .small()
+                                .ghost()
+                                .label("Export…")
+                                .tooltip("Run the full dataset and write this table to a file")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ExportTable), cx);
                                 }),
                         )
                     }),
@@ -6068,15 +6303,43 @@ impl Render for PreviewPanel {
 struct PreviewTable {
     columns: Vec<String>,
     dtypes: Vec<String>,
+    /// The rows and index as the worker sent them. Never reordered.
     rows: Vec<Vec<Value>>,
     index: Vec<String>,
+    /// Row numbers shown, after the search and the sort.
+    order: Vec<usize>,
+    search: String,
+    /// Sorted column (data column, not counting the index) and descending.
+    sort: Option<(usize, bool)>,
 }
+
+impl PreviewTable {
+    fn reorder(&mut self) {
+        self.order = crate::table_view::filter_rows(&self.rows, &self.search);
+        if let Some((column, descending)) = self.sort {
+            crate::table_view::sort_rows(&self.rows, &mut self.order, column, descending);
+        }
+    }
+
+    fn numeric(&self, column: usize) -> bool {
+        self.dtypes.get(column).is_some_and(|dtype| {
+            let dtype = dtype.to_lowercase();
+            dtype.starts_with("int") || dtype.starts_with("uint") || dtype.starts_with("float")
+        })
+    }
+
+    /// The rows on screen as tab-separated text, for the clipboard.
+    fn shown_tsv(&self) -> String {
+        crate::table_view::to_tsv(&self.columns, &self.index, &self.rows, &self.order)
+    }
+}
+
 impl TableDelegate for PreviewTable {
     fn columns_count(&self, _: &App) -> usize {
         self.columns.len() + 1
     }
     fn rows_count(&self, _: &App) -> usize {
-        self.rows.len()
+        self.order.len()
     }
     fn column(&self, col_ix: usize, _: &App) -> Column {
         if col_ix == 0 {
@@ -6090,11 +6353,7 @@ impl TableDelegate for PreviewTable {
                 .get(col_ix - 1)
                 .map(String::as_str)
                 .unwrap_or("");
-            let numeric = self
-                .rows
-                .first()
-                .and_then(|row| row.get(col_ix - 1))
-                .is_some_and(|cell| cell.is_number());
+            let numeric = self.numeric(col_ix - 1);
             let column = Column::new(name, name).width(140.).sortable();
             if numeric { column.text_right() } else { column }
         }
@@ -6133,16 +6392,23 @@ impl TableDelegate for PreviewTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
+        let source = self.order.get(row_ix).copied().unwrap_or(row_ix);
+        let cell = self
+            .rows
+            .get(source)
+            .and_then(|row| row.get(col_ix.wrapping_sub(1)));
+        let missing = col_ix > 0 && cell.is_none_or(Value::is_null);
         let text = if col_ix == 0 {
-            self.index.get(row_ix).cloned().unwrap_or_default()
+            self.index.get(source).cloned().unwrap_or_default()
+        } else if missing {
+            "—".to_string()
         } else {
-            self.rows
-                .get(row_ix)
-                .and_then(|row| row.get(col_ix - 1))
-                .map(cell_text)
-                .unwrap_or_else(|| "—".into())
+            cell.map(cell_text).unwrap_or_default()
         };
-        div().font_family(mono).child(text)
+        div()
+            .font_family(mono)
+            .when(missing, |cell| cell.text_color(cx.theme().muted_foreground))
+            .child(text)
     }
     fn perform_sort(
         &mut self,
@@ -6154,17 +6420,12 @@ impl TableDelegate for PreviewTable {
         if col_ix == 0 {
             return;
         }
-        let ix = col_ix - 1;
-        let desc = matches!(sort, ColumnSort::Descending);
-        self.rows.sort_by(|a, b| {
-            let left = a.get(ix).map(cell_text).unwrap_or_default();
-            let right = b.get(ix).map(cell_text).unwrap_or_default();
-            if desc {
-                right.cmp(&left)
-            } else {
-                left.cmp(&right)
-            }
-        });
+        self.sort = match sort {
+            ColumnSort::Ascending => Some((col_ix - 1, false)),
+            ColumnSort::Descending => Some((col_ix - 1, true)),
+            _ => None,
+        };
+        self.reorder();
     }
 }
 

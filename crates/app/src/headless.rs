@@ -104,6 +104,17 @@ pub fn run_pipeline(request: CliRequest) -> i32 {
                 eprintln!("{}", error.message);
                 return 3;
             }
+            let writer = graph.node(&node).is_some_and(|record| {
+                matches!(
+                    record.feature.as_str(),
+                    "to_csv" | "to_excel" | "to_json" | "to_parquet" | "to_sql"
+                )
+            });
+            if writer && reply.written.is_none() {
+                // A preview caps the readers, so the writer leaves its file
+                // alone. Say so on stderr; stdout stays the table.
+                eprintln!("preview: {node} did not write its file. Add --full to write it.");
+            }
             if request.output.is_none() {
                 match fs::read(&output) {
                     Ok(bytes) => {

@@ -580,6 +580,84 @@ class BatchTests(unittest.TestCase):
         )
         self.assertEqual(unique["rows"][unique["index"].index("city")][0], 3)
 
+    def test_a_preview_never_writes_and_a_full_run_does(self):
+        target = self.tmp / "keep.csv"
+        target.write_text("original\n", encoding="utf-8")
+        graph = graph_of(
+            [self.reader(), node("n2", "to_csv", {"path": str(target), "index": "no"})],
+            [edge("n1", "n2")],
+        )
+        preview = run_job(
+            {"generation": 1, "mode": "preview", "graph": graph, "node": "n2", "base_dir": str(self.tmp)}
+        )
+        self.assertIsNone(preview.get("error"))
+        self.assertIsNone(preview.get("written"))
+        # A capped preview must not overwrite the real file.
+        self.assertEqual(target.read_text(encoding="utf-8"), "original\n")
+        full = run_job(
+            {"generation": 2, "mode": "full", "graph": graph, "node": "n2", "base_dir": str(self.tmp)}
+        )
+        self.assertIsNone(full.get("error"))
+        self.assertEqual(full.get("written"), str(target))
+        self.assertIn("name,city", target.read_text(encoding="utf-8"))
+        # A second full run writes again, even though the frame is cached.
+        target.write_text("changed\n", encoding="utf-8")
+        again = run_job(
+            {"generation": 3, "mode": "full", "graph": graph, "node": "n2", "base_dir": str(self.tmp)}
+        )
+        self.assertEqual(again.get("written"), str(target))
+        self.assertIn("name,city", target.read_text(encoding="utf-8"))
+
+    def test_export_writes_the_format_the_suffix_names(self):
+        graph = graph_of([self.reader(), node("n2", "head", {"n": 2})], [edge("n1", "n2")])
+        for suffix, check in (
+            ("csv", lambda p: "name" in p.read_text(encoding="utf-8").splitlines()[0]),
+            ("tsv", lambda p: "\t" in p.read_text(encoding="utf-8").splitlines()[0]),
+            ("json", lambda p: p.read_text(encoding="utf-8").startswith("[")),
+            ("xlsx", lambda p: p.read_bytes()[:2] == b"PK"),
+            ("parquet", lambda p: p.read_bytes()[:4] == b"PAR1"),
+        ):
+            target = self.tmp / f"table.{suffix}"
+            reply = run_job(
+                {
+                    "generation": 1,
+                    "mode": "full",
+                    "op": "export",
+                    "output": str(target),
+                    "graph": graph,
+                    "node": "n2",
+                    "base_dir": str(self.tmp),
+                }
+            )
+            self.assertIsNone(reply.get("error"), reply.get("error"))
+            self.assertEqual(reply["n"], 2, suffix)
+            self.assertTrue(check(target), suffix)
+        bad = run_job(
+            {
+                "generation": 1,
+                "mode": "full",
+                "op": "export",
+                "output": str(self.tmp / "table.doc"),
+                "graph": graph,
+                "node": "n2",
+                "base_dir": str(self.tmp),
+            }
+        )
+        self.assertIn(".doc", bad["error"]["message"])
+
+    def full_job(self, nodes, edges, node_id):
+        reply = run_job(
+            {
+                "generation": 1,
+                "mode": "full",
+                "graph": graph_of(nodes, edges),
+                "node": node_id,
+                "base_dir": str(self.tmp),
+            }
+        )
+        self.assertIsNone(reply.get("error"), reply.get("error"))
+        return reply
+
     def test_writers_require_a_path_and_write_the_frame(self):
         missing = run_job(
             {
@@ -595,7 +673,7 @@ class BatchTests(unittest.TestCase):
         )
         self.assertIn("no path", missing["error"]["message"])
         csv_path = self.tmp / "out.csv"
-        written = self.job(
+        written = self.full_job(
             [self.reader(), node("n2", "to_csv", {"path": str(csv_path), "index": "no"})],
             [edge("n1", "n2")],
             "n2",
@@ -603,21 +681,21 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(written["n"], 4)
         self.assertIn("name,city,qty,when,note", csv_path.read_text(encoding="utf-8").splitlines()[0])
         excel = self.tmp / "out.xlsx"
-        self.job(
+        self.full_job(
             [self.reader(), node("n2", "to_excel", {"path": str(excel), "sheet": "People", "index": "no"})],
             [edge("n1", "n2")],
             "n2",
         )
         self.assertTrue(excel.is_file())
         blob = self.tmp / "out.json"
-        self.job(
+        self.full_job(
             [self.reader(), node("n2", "to_json", {"path": str(blob), "orient": "records"})],
             [edge("n1", "n2")],
             "n2",
         )
         self.assertIn("Ada", blob.read_text(encoding="utf-8"))
         parquet = self.tmp / "out.parquet"
-        self.job(
+        self.full_job(
             [self.reader(), node("n2", "to_parquet", {"path": str(parquet), "index": "no"})],
             [edge("n1", "n2")],
             "n2",

@@ -33,6 +33,7 @@ LOOP_PREVIEW_CAP = 3
 stats = {"computed": 0}
 
 _cache: dict[str, Any] = {}
+_WRITERS = ("to_csv", "to_excel", "to_json", "to_parquet", "to_sql")
 
 # Cache keys ever produced per node id, so a reset can find them.
 _node_keys: dict[str, set[str]] = {}
@@ -198,7 +199,10 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
             path = job.get("output")
             if not path:
                 raise NodeError(node_id, "export needs an output path")
-            write_csv(result, Path(path))
+            try:
+                write_table(result, Path(path))
+            except ValueError as exc:
+                raise NodeError(node_id, str(exc)) from exc
             payload = empty_payload(result)
             payload["csv_path"] = str(path)
         else:
@@ -222,6 +226,10 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
         )
         if fit := take_fit(node_id):
             payload["fitted"] = fit
+        from pipeline.batch import take_written
+
+        if written := take_written(node_id):
+            payload["written"] = written
         return payload
     except NodeError as exc:
         return {
@@ -535,7 +543,10 @@ def compute_node(
     }
     key = hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode()).hexdigest()
     _node_keys.setdefault(node_id, set()).add(key)
-    if key in _cache:
+    # A writer in a full run always writes, so the file matches the graph
+    # even when someone changed it on disk since the last run.
+    writes = mode == "full" and node.get("type") in _WRITERS
+    if key in _cache and not writes:
         return _cache[key], key
     # A node fed by an inactive branch is skipped without executing. end_if
     # is the merge point and looks at both inputs itself.
@@ -832,7 +843,12 @@ def execute(
         try:
             return frame.query(expr)
         except Exception as exc:  # noqa: BLE001
-            raise NodeError(node_id, f"query failed: {exc}") from exc
+            # numexpr, when installed, refuses method calls such as
+            # .str.contains; the python engine runs them.
+            try:
+                return frame.query(expr, engine="python")
+            except Exception:  # noqa: BLE001
+                raise NodeError(node_id, f"query failed: {exc}") from exc
     if kind == "column":
         frame = require_frame_or_series()
         if not isinstance(frame, pd.DataFrame):
@@ -875,7 +891,7 @@ def execute(
         return require_frame_or_series()
     from pipeline.batch import run_batch
 
-    batched = run_batch(kind, node_id, params, require_frame_or_series, base_dir)
+    batched = run_batch(kind, node_id, params, require_frame_or_series, base_dir, mode)
     if batched is not _MISSING:
         return batched
     from pipeline.more import run_more
@@ -1530,6 +1546,37 @@ def empty_payload(value: Any) -> dict[str, Any]:
         "rows": [],
         "n": int(n),
     }
+
+
+EXPORT_SUFFIXES = (".csv", ".tsv", ".txt", ".xlsx", ".parquet", ".json")
+
+
+def write_table(value: Any, path: Path) -> None:
+    """Write a node's output in the format the file suffix names."""
+    suffix = path.suffix.lower()
+    if suffix in ("", ".csv"):
+        write_csv(value, path)
+        return
+    if suffix not in EXPORT_SUFFIXES:
+        raise ValueError(
+            f"cannot export {suffix}: use " + ", ".join(EXPORT_SUFFIXES)
+        )
+    if isinstance(value, pd.Series):
+        frame = value.to_frame()
+    elif isinstance(value, pd.DataFrame):
+        frame = value
+    else:
+        payload = payload_of(value, 10**9)
+        frame = pd.DataFrame(payload["rows"], columns=payload["columns"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if suffix in (".tsv", ".txt"):
+        frame.to_csv(path, sep="\t", index=True)
+    elif suffix == ".xlsx":
+        frame.to_excel(path, index=True)
+    elif suffix == ".parquet":
+        frame.to_parquet(path, index=True)
+    elif suffix == ".json":
+        frame.to_json(path, orient="records")
 
 
 def write_csv(value: Any, path: Path) -> None:

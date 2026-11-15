@@ -56,14 +56,38 @@ _STR_PLAIN = {
 }
 
 
-def run_batch(kind: str, node_id: str, params: dict[str, Any], fetch, base_dir: Path):
+# Files written by the last job, by node id. A preview writes nothing, so
+# the window can tell a written file from a planned one.
+_WRITTEN: dict[str, str] = {}
+
+
+def take_written(node_id: str) -> str | None:
+    return _WRITTEN.pop(node_id, None)
+
+
+def run_batch(
+    kind: str,
+    node_id: str,
+    params: dict[str, Any],
+    fetch,
+    base_dir: Path,
+    mode: str = "full",
+):
     from pipeline.run import NodeError, _MISSING
 
     if kind not in _HANDLED:
         return _MISSING
     try:
         if kind in ("to_csv", "to_excel", "to_json", "to_parquet", "to_sql"):
-            return _write(kind, node_id, fetch(), params, base_dir)
+            frame = fetch()
+            if mode != "full":
+                # A preview runs on capped input. Writing it would overwrite
+                # the real file with a partial table, so the writer passes
+                # the frame through and writes nothing.
+                if not str(params.get("path") or "").strip():
+                    raise NodeError(node_id, "no path")
+                return frame
+            return _write(kind, node_id, frame, params, base_dir)
         if kind == "join":
             return _join(node_id, fetch, params)
         if kind == "merge_asof":
@@ -147,6 +171,7 @@ def _write(kind: str, node_id: str, frame: Any, params: dict[str, Any], base_dir
         target.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(target) as con:
             frame.to_sql(table, con, if_exists=if_exists, index=index)
+        _WRITTEN[node_id] = str(target)
         return frame
     target.parent.mkdir(parents=True, exist_ok=True)
     if kind == "to_csv":
@@ -160,6 +185,7 @@ def _write(kind: str, node_id: str, frame: Any, params: dict[str, Any], base_dir
     elif kind == "to_parquet":
         payload = frame.to_frame() if isinstance(frame, pd.Series) else frame
         payload.to_parquet(target, index=index)
+    _WRITTEN[node_id] = str(target)
     return frame
 
 

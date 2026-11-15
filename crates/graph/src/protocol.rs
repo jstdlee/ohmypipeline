@@ -98,6 +98,10 @@ pub struct Reply {
     pub error: Option<WorkerError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csv_path: Option<String>,
+    /// The file a writer node wrote in this run. A preview writes nothing,
+    /// so this is set only for a full run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<String>,
     /// Fitted parameters from a scaler or OLS node, when this run fit them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitted: Option<Value>,
@@ -255,6 +259,7 @@ mod tests {
             claim: "preview".into(),
             error: None,
             csv_path: None,
+            written: None,
             fitted: None,
             computed: vec!["n1".into(), "n3".into()],
             stats: None,
@@ -312,6 +317,7 @@ mod tests {
             claim: "preview".into(),
             error: None,
             csv_path: None,
+            written: None,
             fitted: None,
             computed: Vec::new(),
             stats: Some(vec![ColumnStats {

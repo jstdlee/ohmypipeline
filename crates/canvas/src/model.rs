@@ -4526,6 +4526,7 @@ fn output_body(
     ) {
         let (text, color) = match paint.note.as_deref() {
             Some(note) if note.starts_with("Wrote") => (note.to_string(), paint.success),
+            Some(note) if note.starts_with("Preview") => (note.to_string(), paint.muted),
             Some(note) => (note.to_string(), paint.danger),
             None => ("Set a path, then run".to_string(), paint.muted),
         };
