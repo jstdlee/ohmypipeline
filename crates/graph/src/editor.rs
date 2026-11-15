@@ -1310,6 +1310,7 @@ impl Document {
         let mut trial = self.graph.clone();
         trial.edges.retain(|edge| !picked.contains(&edge.id));
         let mut accepted: Vec<Edge> = Vec::new();
+        let mut moved_ids: BTreeSet<String> = BTreeSet::new();
         let mut moved = 0usize;
         let mut rejected = 0usize;
         for edge in self
@@ -1329,6 +1330,7 @@ impl Document {
             if try_connect(&trial, new_from, new_port, &edge.to, &edge.to_port).is_ok() {
                 trial.edges.push(candidate.clone());
                 accepted.push(candidate);
+                moved_ids.insert(edge.id.clone());
                 moved += 1;
             } else {
                 rejected += 1;
@@ -1336,7 +1338,8 @@ impl Document {
         }
         if moved > 0 {
             let apply = |graph: &mut Graph| {
-                graph.edges.retain(|edge| !picked.contains(&edge.id));
+                // Only the wires that moved leave their old source.
+                graph.edges.retain(|edge| !moved_ids.contains(&edge.id));
                 graph.edges.extend(accepted.clone());
             };
             if self.history.open.is_some() {
@@ -1346,6 +1349,34 @@ impl Document {
             }
         }
         (moved, rejected)
+    }
+
+    /// Move wires that a gesture already detached from the graph. Each
+    /// wire is put back first, then moved with [`Document::rewire_sources`],
+    /// so a wire the rules reject stays on its old source and none is lost.
+    pub fn rewire_detached(
+        &mut self,
+        edges: &[Edge],
+        new_from: &str,
+        new_port: &str,
+    ) -> (usize, usize) {
+        if self.readonly || edges.is_empty() {
+            return (0, edges.len());
+        }
+        let restore = |graph: &mut Graph| {
+            for edge in edges {
+                if !graph.edges.iter().any(|item| item.id == edge.id) {
+                    graph.edges.push(edge.clone());
+                }
+            }
+        };
+        if self.history.open.is_some() {
+            restore(&mut self.graph);
+        } else {
+            self.mutate(restore);
+        }
+        let ids: Vec<String> = edges.iter().map(|edge| edge.id.clone()).collect();
+        self.rewire_sources(&ids, new_from, new_port)
     }
 
     pub fn features_accepting(&self, ty: TypeName) -> Vec<&'static FeatureDef> {
@@ -1867,6 +1898,41 @@ mod tests {
         let mut frozen = Document::from_graph(doc.graph().clone());
         frozen.readonly = true;
         assert_eq!(frozen.rewire_sources(&ids, &b, "out"), (0, ids.len()));
+    }
+
+    #[test]
+    fn rewire_detached_moves_wires_picked_up_in_a_gesture() {
+        // The canvas detaches the wires when the Ctrl-drag starts, so the
+        // move must work from the detached records, not from ids that are
+        // no longer in the graph.
+        let (mut doc, a, b, d, ids) = doc_with_fan();
+        doc.begin_gesture();
+        let detached: Vec<Edge> = ids.iter().filter_map(|id| doc.detach(id)).collect();
+        assert!(doc.graph().edges.is_empty());
+        let (moved, rejected) = doc.rewire_detached(&detached, &d, "out");
+        doc.commit_gesture();
+        assert_eq!((moved, rejected), (2, 0));
+        assert_eq!(doc.graph().edges.len(), 2);
+        assert!(doc.graph().edges.iter().all(|edge| edge.from == d));
+        assert!(doc.graph().edges.iter().any(|edge| edge.to == b));
+        assert!(doc.undo());
+        assert!(doc.graph().edges.iter().all(|edge| edge.from == a));
+        assert_eq!(doc.graph().edges.len(), 2);
+    }
+
+    #[test]
+    fn rewire_detached_restores_wires_the_rules_reject() {
+        let (mut doc, a, b, _, ids) = doc_with_fan();
+        doc.begin_gesture();
+        let detached: Vec<Edge> = ids.iter().filter_map(|id| doc.detach(id)).collect();
+        // Moving onto `b` would make b -> b for one wire and is a cycle.
+        let (moved, rejected) = doc.rewire_detached(&detached, &b, "out");
+        doc.commit_gesture();
+        assert_eq!(moved + rejected, 2);
+        assert!(rejected >= 1);
+        // Nothing is lost: every wire still exists, moved or restored.
+        assert_eq!(doc.graph().edges.len(), 2);
+        assert!(doc.graph().edges.iter().any(|edge| edge.from == a));
     }
 
     #[test]

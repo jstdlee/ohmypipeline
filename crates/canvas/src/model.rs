@@ -2097,10 +2097,9 @@ impl CanvasModel {
                 ..
             }) => {
                 if !rewired.is_empty() {
-                    let ids: Vec<String> = rewired.iter().map(|edge| edge.id.clone()).collect();
                     let origin = from.clone().unwrap_or_default().0;
                     if let Some((node, port)) = self.output_drop_at(pointer, &origin) {
-                        let (moved, rejected) = self.editor.rewire_sources(&ids, &node, &port);
+                        let (moved, rejected) = self.editor.rewire_detached(&rewired, &node, &port);
                         self.editor.commit_gesture();
                         self.status = if rejected > 0 {
                             format!("moved {moved}, rejected {rejected}")
@@ -2118,20 +2117,49 @@ impl CanvasModel {
                 } else if let Some((from_node, from_port)) = from.clone()
                     && let Some((to_node, to_port)) = self.snap_at(pointer, &from_node, &from_port)
                 {
-                    let _ = self
-                        .editor
-                        .connect(&from_node, &from_port, &to_node, &to_port);
-                    self.status.clear();
+                    if to.as_ref() == Some(&(to_node.clone(), to_port.clone())) {
+                        // A detached end dropped back on its own input: put the
+                        // old wire back as it was, reroutes included, with no
+                        // undo entry.
+                        self.editor.cancel_gesture();
+                    } else {
+                        match self
+                            .editor
+                            .connect(&from_node, &from_port, &to_node, &to_port)
+                        {
+                            Ok(_) => self.status.clear(),
+                            Err(reason) => self.status = reject_status(reason),
+                        }
+                        self.editor.commit_gesture();
+                    }
+                    self.changed(cx);
+                } else if from.is_some() && to.is_some() {
+                    // A detached wire end released on empty canvas deletes the
+                    // wire. Undo brings it back.
+                    self.editor.commit_gesture();
+                    self.status = "wire removed".to_string();
+                    self.changed(cx);
+                } else if from.is_none()
+                    && let Some((to_node, to_port)) = to.clone()
+                    && let Some((node, port)) = self.output_snap_for(pointer, &to_node, &to_port)
+                {
+                    match self.editor.connect(&node, &port, &to_node, &to_port) {
+                        Ok(_) => self.status.clear(),
+                        Err(reason) => self.status = reject_status(reason),
+                    }
                     self.editor.commit_gesture();
                     self.changed(cx);
                 } else if from.is_none()
                     && let Some((to_node, to_port)) = to.clone()
-                    && let Some((node, port)) = self.output_drop_at(pointer, "")
+                    && (pointer.x - origin.x).abs() + (pointer.y - origin.y).abs()
+                        < 6.0 / self.zoom()
                 {
-                    let _ = self.editor.connect(&node, &port, &to_node, &to_port);
+                    // A click on an unconnected input that never dragged does
+                    // nothing, the same as a click that misses.
+                    let _ = (to_node, to_port);
                     self.status.clear();
-                    self.editor.commit_gesture();
-                    self.changed(cx);
+                    self.editor.cancel_gesture();
+                    cx.notify();
                 } else if let Some((to_node, to_port)) = to.clone() {
                     // An input end was dropped on empty space: offer nodes
                     // that can feed the input again.
@@ -2358,14 +2386,102 @@ impl CanvasModel {
             }
             return;
         }
-        if let Some((to_node, to_port)) = to
-            && let Some((node, _)) = self.output_drop_at(pointer, "")
-        {
-            let (left, right) = type_pair_label(self.editor.graph(), &node, &to_node, &to_port);
-            self.status = format!("{} → {}", shorten_types(&left), shorten_types(&right));
-            return;
+        if let Some((to_node, to_port)) = to {
+            if let Some((node, _)) = self.output_snap_for(pointer, &to_node, &to_port) {
+                let (left, right) = type_pair_label(self.editor.graph(), &node, &to_node, &to_port);
+                self.status = format!("{} → {}", shorten_types(&left), shorten_types(&right));
+                return;
+            }
+            if let Some((node, _, reason)) = self.nearest_output_reject(pointer, &to_node, &to_port)
+            {
+                let (left, right) = type_pair_label(self.editor.graph(), &node, &to_node, &to_port);
+                self.status = reject_message(reason, &shorten_types(&left), &shorten_types(&right));
+                return;
+            }
         }
         self.status.clear();
+    }
+
+    /// The output port a free wire end should snap to when the drag holds
+    /// an input. Compatibility is the real connect rule for that input, so a
+    /// wrong type, a cycle, or a duplicate never snaps.
+    fn output_snap_for(&self, pointer: Point, to: &str, to_port: &str) -> Option<(String, String)> {
+        self.output_candidates(pointer, to, to_port)
+            .and_then(|candidates| {
+                let index = pick_snap(&candidates)?;
+                Some((
+                    candidates[index].node.clone(),
+                    candidates[index].port.clone(),
+                ))
+            })
+    }
+
+    fn output_candidates(
+        &self,
+        pointer: Point,
+        to: &str,
+        to_port: &str,
+    ) -> Option<Vec<SnapCandidate>> {
+        let graph = self.editor.graph();
+        let zoom = graph.camera.zoom.max(0.05);
+        let hidden = crate::frames::collapsed_members(graph);
+        let mut candidates = Vec::new();
+        for node in &graph.nodes {
+            if node.id == to || hidden.contains_key(&node.id) {
+                continue;
+            }
+            for slot in port_slots(node) {
+                if slot.side != Side::Out {
+                    continue;
+                }
+                let dx = (slot.center.x - pointer.x) * zoom;
+                let dy = (slot.center.y - pointer.y) * zoom;
+                let compatible = try_connect(graph, &node.id, &slot.name, to, to_port).is_ok();
+                candidates.push(SnapCandidate {
+                    node: node.id.clone(),
+                    port: slot.name,
+                    distance_px: (dx * dx + dy * dy).sqrt(),
+                    compatible,
+                });
+            }
+        }
+        Some(candidates)
+    }
+
+    /// The closest output inside the snap radius that the input rejects, and
+    /// why, so the reason shows before release.
+    fn nearest_output_reject(
+        &self,
+        pointer: Point,
+        to: &str,
+        to_port: &str,
+    ) -> Option<(String, String, Reject)> {
+        let graph = self.editor.graph();
+        let zoom = graph.camera.zoom.max(0.05);
+        let hidden = crate::frames::collapsed_members(graph);
+        let mut best: Option<(f32, String, String, Reject)> = None;
+        for node in &graph.nodes {
+            if node.id == to || hidden.contains_key(&node.id) {
+                continue;
+            }
+            for slot in port_slots(node) {
+                if slot.side != Side::Out {
+                    continue;
+                }
+                let distance = (((slot.center.x - pointer.x) * zoom).powi(2)
+                    + ((slot.center.y - pointer.y) * zoom).powi(2))
+                .sqrt();
+                if distance > SNAP_RADIUS_PX {
+                    continue;
+                }
+                if let Err(reason) = try_connect(graph, &node.id, &slot.name, to, to_port)
+                    && best.as_ref().map(|(b, ..)| distance < *b).unwrap_or(true)
+                {
+                    best = Some((distance, node.id.clone(), slot.name.clone(), reason));
+                }
+            }
+        }
+        best.map(|(_, node, port, reason)| (node, port, reason))
     }
 
     fn nearest_reject(
@@ -2579,7 +2695,13 @@ impl CanvasModel {
         let slot = port_slots(target)
             .into_iter()
             .find(|slot| slot.name == *to_port && slot.side == Side::In)?;
-        let snap = self.output_drop_at(*pointer, "");
+        let snap = self.output_snap_for(*pointer, to_node, to_port);
+        let reject = if snap.is_none() {
+            self.nearest_output_reject(*pointer, to_node, to_port)
+                .map(|(_, _, reason)| reason)
+        } else {
+            None
+        };
         let end = if let Some((node, port)) = &snap {
             self.editor
                 .graph()
@@ -2599,7 +2721,7 @@ impl CanvasModel {
             to: slot.center,
             extra_from: Vec::new(),
             snapped: snap,
-            reject: None,
+            reject,
             message: self.status.clone(),
         })
     }
@@ -5131,4 +5253,12 @@ fn mark_element(
         );
     }
     body.into_any_element()
+}
+
+/// Status text for a connect that the rules refused after release.
+fn reject_status(reason: Reject) -> String {
+    match reason {
+        Reject::Type => "those types do not connect".to_string(),
+        other => reject_message(other, "", ""),
+    }
 }
