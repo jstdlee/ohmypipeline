@@ -545,6 +545,31 @@ impl Node {
                 }
             }
             "change_headers" => mapping_summary(self.params.get(HEADER_PAIRS)),
+            "filter" | "drop" => {
+                let columns = self.param_str("columns");
+                let verb = if self.feature == "drop" {
+                    "drop"
+                } else {
+                    "keep"
+                };
+                if columns.trim().is_empty() {
+                    "no columns".to_string()
+                } else {
+                    format!("{verb} {columns}")
+                }
+            }
+            "astype" => {
+                let column = self.param_str("column");
+                let dtype = self.param_str("dtype");
+                if column.is_empty() {
+                    "no column".to_string()
+                } else {
+                    format!(
+                        "{column} → {}",
+                        if dtype.is_empty() { "float" } else { &dtype }
+                    )
+                }
+            }
             "query" => {
                 let expr = self.param_str("expr");
                 if expr.is_empty() {
@@ -1061,5 +1086,23 @@ mod tests {
         let mut bare = Graph::default();
         bare.nodes.push(node("n1", "loop_start"));
         assert_eq!(sinks(&bare), vec!["n1".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod column_summary_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn column_cards_name_their_columns() {
+        let mut keep = Node::new("n1".to_string(), "filter", Point::new(0.0, 0.0));
+        keep.params
+            .insert("columns".into(), json!("month, revenue"));
+        assert_eq!(keep.summary(), "keep month, revenue");
+        let mut cast = Node::new("n2".to_string(), "astype", Point::new(0.0, 0.0));
+        cast.params.insert("column".into(), json!("qty"));
+        cast.params.insert("dtype".into(), json!("int"));
+        assert_eq!(cast.summary(), "qty → int");
     }
 }

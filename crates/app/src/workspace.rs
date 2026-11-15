@@ -4216,8 +4216,10 @@ impl InspectorPanel {
             python_rows: Vec::new(),
             python_count: 0,
             bound: None,
-            picker_search: cx.new(|cx| InputState::new(window, cx)),
-            picker_pattern: cx.new(|cx| InputState::new(window, cx)),
+            picker_search: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Filter the column list…")),
+            picker_pattern: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Regex, such as ^q")),
         }
     }
 
@@ -4362,44 +4364,57 @@ impl InspectorPanel {
             pairs
         };
         for (from_text, to_text) in pairs {
-            let from = cx.new(|cx| InputState::new(window, cx));
-            let to = cx.new(|cx| InputState::new(window, cx));
-            from.update(cx, |state, cx| state.set_value(from_text, window, cx));
-            to.update(cx, |state, cx| state.set_value(to_text, window, cx));
-            let mut subs = Vec::new();
-            for input in [&from, &to] {
-                let session = self.session.clone();
-                let node_id = node.id.clone();
-                subs.push(cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Focus) {
-                        this.session.update(cx, |session, cx| {
-                            session.canvas.update(cx, |canvas, _| canvas.begin_edit());
-                        });
-                    }
-                    if matches!(event, InputEvent::Change) {
-                        this.write_mapping(&node_id, &session, cx);
-                    }
-                    if matches!(event, InputEvent::Blur) {
-                        this.session.update(cx, |session, cx| {
-                            session
-                                .canvas
-                                .update(cx, |canvas, cx| canvas.commit_edit(cx));
-                        });
-                    }
-                }));
-            }
-            self.mapping.push(MapRow {
-                from,
-                to,
-                _subs: subs,
-            });
+            self.push_map_row(&node.id, from_text, to_text, window, cx);
         }
+    }
+
+    /// One rename row: a from field, a to field, and their subscriptions.
+    fn push_map_row(
+        &mut self,
+        node_id: &str,
+        from_text: String,
+        to_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from = cx.new(|cx| InputState::new(window, cx));
+        let to = cx.new(|cx| InputState::new(window, cx));
+        from.update(cx, |state, cx| state.set_value(from_text, window, cx));
+        to.update(cx, |state, cx| state.set_value(to_text, window, cx));
+        let mut subs = Vec::new();
+        for input in [&from, &to] {
+            let session = self.session.clone();
+            let node_id = node_id.to_string();
+            subs.push(cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Focus) {
+                    this.session.update(cx, |session, cx| {
+                        session.canvas.update(cx, |canvas, _| canvas.begin_edit());
+                    });
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.write_mapping(&node_id, &session, cx);
+                }
+                if matches!(event, InputEvent::Blur) {
+                    this.session.update(cx, |session, cx| {
+                        session
+                            .canvas
+                            .update(cx, |canvas, cx| canvas.commit_edit(cx));
+                    });
+                }
+            }));
+        }
+        self.mapping.push(MapRow {
+            from,
+            to,
+            _subs: subs,
+        });
     }
 
     fn write_mapping(&self, node_id: &str, session: &Entity<Session>, cx: &mut Context<Self>) {
         let pairs: Vec<Value> = self
             .mapping
             .iter()
+            .filter(|row| !row.from.read(cx).value().trim().is_empty())
             .map(|row| {
                 json!({
                     "from": row.from.read(cx).value().to_string(),
@@ -4628,11 +4643,28 @@ impl InspectorPanel {
 
     fn batch_picker(
         &self,
+        node_id: &str,
         field: &str,
         input: Entity<InputState>,
         choices: &[String],
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
+        // `set_value` sends no Change event, so each button also writes the
+        // parameter itself, as one undo step.
+        let save = {
+            let session = self.session.clone();
+            let node_id = node_id.to_string();
+            let field = field.to_string();
+            std::rc::Rc::new(move |text: String, cx: &mut App| {
+                session.update(cx, |session, cx| {
+                    session.canvas.update(cx, |canvas, cx| {
+                        canvas.begin_edit();
+                        canvas.set_param(&node_id, &field, json!(text), cx);
+                        canvas.commit_edit(cx);
+                    });
+                });
+            })
+        };
         let search = self.picker_search.read(cx).value().to_string();
         let pattern = self.picker_pattern.read(cx).value().to_string();
         let regex = regex::Regex::new(&pattern).ok();
@@ -4652,12 +4684,44 @@ impl InspectorPanel {
         let mut column = div().flex().flex_col().gap_1();
         column = column.child(Input::new(&self.picker_search).small());
         column = column.child(Input::new(&self.picker_pattern).small());
+        // Each column not chosen yet is one click away.
+        let mut offer = div().flex().flex_row().flex_wrap().gap_1();
+        for name in matches.iter().filter(|name| !selected.contains(name)) {
+            let name = name.clone();
+            let input_one = input.clone();
+            let save_one = save.clone();
+            offer = offer.child(
+                Button::new(SharedString::from(format!("pick-one-{field}-{name}")))
+                    .ghost()
+                    .small()
+                    .compact()
+                    .icon(IconName::Plus)
+                    .label(name.clone())
+                    .on_click(move |_, window, cx| {
+                        let mut current = split_list(&input_one.read(cx).value());
+                        if !current.iter().any(|item| item == &name) {
+                            current.push(name.clone());
+                        }
+                        let text = current.join(", ");
+                        input_one.update(cx, |state, cx| {
+                            state.set_value(text.clone(), window, cx);
+                        });
+                        save_one(text, cx);
+                    }),
+            );
+        }
+        column = column.child(offer);
         let input_add = input.clone();
         let matches_add = matches.clone();
+        let save_add = save.clone();
         column = column.child(
             Button::new(SharedString::from(format!("pick-add-{field}")))
                 .small()
-                .label("Add matches")
+                .label(if search.is_empty() && pattern.is_empty() {
+                    "Add all".to_string()
+                } else {
+                    format!("Add {} matches", matches.len())
+                })
                 .on_click(move |_, window, cx| {
                     let mut current = split_list(&input_add.read(cx).value());
                     for name in &matches_add {
@@ -4667,14 +4731,16 @@ impl InspectorPanel {
                     }
                     let text = current.join(", ");
                     input_add.update(cx, |state, cx| {
-                        state.set_value(text, window, cx);
+                        state.set_value(text.clone(), window, cx);
                     });
+                    save_add(text, cx);
                 }),
         );
         let mut chosen = div().flex().flex_row().flex_wrap().gap_1();
         for name in &selected {
             let name = name.clone();
             let input_remove = input.clone();
+            let save_remove = save.clone();
             chosen = chosen.child(
                 Button::new(SharedString::from(format!("pick-drop-{field}-{name}")))
                     .ghost()
@@ -4687,13 +4753,15 @@ impl InspectorPanel {
                             .collect::<Vec<_>>()
                             .join(", ");
                         input_remove.update(cx, |state, cx| {
-                            state.set_value(text, window, cx);
+                            state.set_value(text.clone(), window, cx);
                         });
+                        save_remove(text, cx);
                     }),
             );
         }
         column = column.child(chosen);
         let input_clear = input.clone();
+        let save_clear = save.clone();
         column = column.child(
             Button::new(SharedString::from(format!("pick-clear-{field}")))
                 .ghost()
@@ -4703,6 +4771,7 @@ impl InspectorPanel {
                     input_clear.update(cx, |state, cx| {
                         state.set_value(String::new(), window, cx);
                     });
+                    save_clear(String::new(), cx);
                 }),
         );
         column.into_any_element()
@@ -4788,6 +4857,7 @@ impl InspectorPanel {
                 session.canvas.read(cx).editor().graph(),
                 node_id,
                 &session.columns,
+                &session.frames,
             )
         });
         let sample = self
@@ -4956,6 +5026,7 @@ impl Render for InspectorPanel {
             self.session.read(cx).canvas.read(cx).editor().graph(),
             &node.id,
             &self.session.read(cx).columns,
+            &self.session.read(cx).frames,
         );
         let def = node.def();
         let mark = node.param_str("mark");
@@ -5149,11 +5220,17 @@ impl Render for InspectorPanel {
                     body = body.child(chips);
                 }
             }
-            if matches!(field.name.as_str(), "ys" | "columns" | "x")
+            if matches!(field.name.as_str(), "ys" | "columns")
                 && !choices.is_empty()
                 && let Some(input) = &field.line
             {
-                body = body.child(self.batch_picker(&field.name, input.clone(), &choices, cx));
+                body = body.child(self.batch_picker(
+                    &node.id,
+                    &field.name,
+                    input.clone(),
+                    &choices,
+                    cx,
+                ));
             }
             if !help.is_empty() {
                 body = body.child(
@@ -5381,7 +5458,7 @@ impl Render for InspectorPanel {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Each row renames a column. Leave the new name empty to drop it."),
+                    .child("Each row renames a column. An empty new name keeps the old name."),
             );
             for (index, row) in self.mapping.iter().enumerate() {
                 body = body.child(
@@ -5397,16 +5474,46 @@ impl Render for InspectorPanel {
                                 .text_color(cx.theme().muted_foreground)
                                 .child("to"),
                         )
-                        .child(div().flex_1().child(Input::new(&row.to).small())),
+                        .child(div().flex_1().child(Input::new(&row.to).small()))
+                        .child(
+                            Button::new(SharedString::from(format!("map-remove-{index}")))
+                                .ghost()
+                                .small()
+                                .compact()
+                                .icon(IconName::Close)
+                                .tooltip("Remove this rename")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if index < this.mapping.len() {
+                                        this.mapping.remove(index);
+                                    }
+                                    if let Some(node_id) = this.bound.clone() {
+                                        let session = this.session.clone();
+                                        this.write_mapping(&node_id, &session, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 );
-                let _ = index;
             }
+            body = body.child(
+                Button::new("map-add-row")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label("Add rename")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(node_id) = this.bound.clone() {
+                            this.push_map_row(&node_id, String::new(), String::new(), window, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
             if !choices.is_empty() {
                 body = body.child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Columns in the file"),
+                        .child("Columns (click to rename)"),
                 );
                 let mut chips = div().flex().flex_row().flex_wrap().gap_1();
                 for choice in &choices {
@@ -5417,13 +5524,25 @@ impl Render for InspectorPanel {
                             .small()
                             .label(choice.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                let mut placed = false;
                                 for row in &this.mapping {
                                     if row.from.read(cx).value().is_empty() {
                                         row.from.update(cx, |state, cx| {
                                             state.set_value(choice.clone(), window, cx);
                                         });
+                                        placed = true;
                                         break;
                                     }
+                                }
+                                // Every row is in use: a click adds one.
+                                if !placed && let Some(node_id) = this.bound.clone() {
+                                    this.push_map_row(
+                                        &node_id,
+                                        choice.clone(),
+                                        String::new(),
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 if let Some(node_id) = this.bound.clone() {
                                     let session = this.session.clone();
@@ -5463,11 +5582,29 @@ impl Render for InspectorPanel {
     }
 }
 
-fn column_choices(graph: &graph::Graph, node: &str, preview: &[String]) -> Vec<String> {
+/// Column names a node's settings can pick from. The last result of the
+/// node that feeds it comes first, because it already reflects renames,
+/// drops and new columns. Without one, the nearest CSV header is read.
+fn column_choices(
+    graph: &graph::Graph,
+    node: &str,
+    preview: &[String],
+    frames: &BTreeMap<String, CachedFrame>,
+) -> Vec<String> {
     let feature = graph
         .node(node)
         .map(|node| node.feature.as_str())
         .unwrap_or("");
+    if let Some(columns) = graph
+        .edges
+        .iter()
+        .find(|edge| edge.to == node)
+        .and_then(|edge| frames.get(&edge.from))
+        .map(|frame| frame.columns.clone())
+        .filter(|columns| !columns.is_empty())
+    {
+        return columns;
+    }
     if matches!(feature, "chart" | "preview_table") && !preview.is_empty() {
         return preview.to_vec();
     }
@@ -5908,6 +6045,13 @@ fn field_help(feature: &str, name: &str) -> &'static str {
         ("crosstab", "columns") => "The column that becomes the new headers.",
         ("crosstab", "values") => "Optional numbers to aggregate. Empty counts the rows.",
         ("isin", "values") => "Comma-separated values to keep.",
+        ("filter", "columns") => {
+            "Columns to keep, in this order. Type them in a new order to reorder."
+        }
+        ("drop", "columns") => "Columns to remove.",
+        ("astype", "dtype") => {
+            "int keeps missing values. datetime parses text dates. category stores repeated labels once."
+        }
         ("calculate", "expr") => {
             "One assignment per line, such as revenue = qty * price. Only + - * / parentheses, numbers, and column names."
         }

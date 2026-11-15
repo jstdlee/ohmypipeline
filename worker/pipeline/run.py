@@ -1140,11 +1140,27 @@ def run_extra(kind, node_id, graph, params, wired, require_frame_or_series, prev
         if kind == "astype":
             column = str(params.get("column") or "")
             dtype = str(params.get("dtype") or "float")
-            mapping = {"float": "float64", "int": "int64", "string": "string", "bool": "bool"}
+            # "int" is the nullable Int64, so a missing value stays missing
+            # instead of failing the cast.
+            mapping = {
+                "float": "float64",
+                "int": "Int64",
+                "string": "string",
+                "bool": "boolean",
+                "category": "category",
+            }
             if column not in frame.columns:
                 raise NodeError(node_id, f"missing column {column}")
             out = frame.copy()
-            out[column] = out[column].astype(mapping.get(dtype, dtype))
+            try:
+                if dtype == "datetime":
+                    out[column] = pd.to_datetime(out[column], errors="raise")
+                elif dtype == "int":
+                    out[column] = pd.to_numeric(out[column], errors="raise").astype("Int64")
+                else:
+                    out[column] = out[column].astype(mapping.get(dtype, dtype))
+            except (TypeError, ValueError) as exc:
+                raise NodeError(node_id, f"cannot make {column} {dtype}: {exc}") from exc
             return out
         if kind == "reset_index":
             return frame.reset_index(drop=False)

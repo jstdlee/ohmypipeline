@@ -659,7 +659,7 @@ pub static CATALOG: &[FeatureDef] = &[
     ),
     feature_row(
         "filter",
-        "Filter",
+        "Select columns",
         "Select",
         &[IN_DF],
         Some(TypeName::Dataframe),
@@ -1713,7 +1713,7 @@ const ASTYPE_PARAM: &[ParamDef] = &[
         kind: ParamKind::Enum,
         wireable: false,
         wire_types: &[],
-        options: &["float", "int", "string", "bool"],
+        options: &["float", "int", "string", "bool", "datetime", "category"],
         default_json: "\"float\"",
     },
 ];

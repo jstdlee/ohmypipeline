@@ -645,6 +645,36 @@ class BatchTests(unittest.TestCase):
         )
         self.assertIn(".doc", bad["error"]["message"])
 
+    def test_astype_int_keeps_missing_values_and_parses_dates(self):
+        ints = self.job(
+            [self.reader(), node("n2", "astype", {"column": "qty", "dtype": "int"})],
+            [edge("n1", "n2")],
+            "n2",
+        )
+        qty = ints["dtypes"][ints["columns"].index("qty")]
+        self.assertEqual(qty.lower(), "int64")
+        self.assertIsNone(ints["rows"][2][ints["columns"].index("qty")])
+        dates = self.job(
+            [self.reader(), node("n2", "astype", {"column": "when", "dtype": "datetime"})],
+            [edge("n1", "n2")],
+            "n2",
+        )
+        self.assertIn("datetime", dates["dtypes"][dates["columns"].index("when")])
+        cats = self.job(
+            [self.reader(), node("n2", "astype", {"column": "city", "dtype": "category"})],
+            [edge("n1", "n2")],
+            "n2",
+        )
+        self.assertEqual(cats["dtypes"][cats["columns"].index("city")], "category")
+
+    def test_filter_keeps_the_typed_column_order(self):
+        reply = self.job(
+            [self.reader(), node("n2", "filter", {"columns": "qty, name"})],
+            [edge("n1", "n2")],
+            "n2",
+        )
+        self.assertEqual(reply["columns"], ["qty", "name"])
+
     def full_job(self, nodes, edges, node_id):
         reply = run_job(
             {
