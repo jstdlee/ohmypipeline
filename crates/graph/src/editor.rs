@@ -1399,7 +1399,11 @@ impl Document {
     pub fn features_producing(&self, ty: TypeName) -> Vec<&'static FeatureDef> {
         feature::CATALOG
             .iter()
-            .filter(|def| def.output == Some(ty) || def.possible_outputs.contains(&ty))
+            .filter(|def| {
+                def.output == Some(ty)
+                    || def.possible_outputs.contains(&ty)
+                    || def.outputs.iter().any(|port| port.accepts.contains(&ty))
+            })
             .collect()
     }
 }
@@ -1992,7 +1996,13 @@ mod tests {
         assert!(tables.iter().all(|def| {
             def.output == Some(TypeName::Dataframe)
                 || def.possible_outputs.contains(&TypeName::Dataframe)
+                || def
+                    .outputs
+                    .iter()
+                    .any(|port| port.accepts.contains(&TypeName::Dataframe))
         }));
+        // A feature with named outputs, such as a branch, also feeds a table.
+        assert!(tables.iter().any(|def| !def.outputs.is_empty()));
         let columns = doc.features_producing(TypeName::Series);
         assert!(columns.iter().any(|def| def.id == "column"));
         assert!(!columns.iter().any(|def| def.id == "read_csv"));

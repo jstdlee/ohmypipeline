@@ -671,6 +671,7 @@ impl Workspace {
                             query: String::new(),
                             highlight: 0,
                             opened: std::time::Instant::now(),
+                            scroll: gpui_kit::ScrollHandle::new(),
                         },
                         window,
                         cx,

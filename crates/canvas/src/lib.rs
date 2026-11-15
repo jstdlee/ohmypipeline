@@ -10,6 +10,7 @@ mod minimap;
 mod model;
 mod motion;
 pub mod perf;
+pub mod placement;
 mod plot;
 
 pub use autolayout::layered_layout;

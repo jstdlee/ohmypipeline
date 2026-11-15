@@ -5,25 +5,22 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, DispatchPhase, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Pixels, Point, SharedString, Styled as _,
-    Window, canvas, div, px,
+    App, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Pixels, Point, ScrollHandle, SharedString, Styled as _,
+    Window, div, px,
 };
-use graph::{
-    FeatureDef, Point as CanvasPoint, TypeName, card_width, features_in, groups, try_connect,
-};
+use graph::{FeatureDef, Point as CanvasPoint, TypeName, features_in, groups};
+
+use canvas::placement;
 
 use crate::workspace::Workspace;
 
-/// Height of a card above its first port row, so a picked node lands with the
-/// compatible port near the drop point.
-const PORT_ANCHOR_Y: f32 = 63.0;
 /// The fade and slide of the popover entrance.
 const ENTRANCE_SECS: f32 = 0.14;
 
@@ -42,6 +39,8 @@ pub struct NodeSearch {
     pub query: String,
     pub highlight: usize,
     pub opened: Instant,
+    /// Keeps the highlighted row in view while arrows walk the list.
+    pub scroll: ScrollHandle,
 }
 
 /// Features the popover lists, grouped in catalog order, with the flat order
@@ -100,14 +99,35 @@ impl Workspace {
             groups: Vec::new(),
             flat: Vec::new(),
         };
+        if !query.is_empty() {
+            // A query gives one ranked list, best first; each row still names
+            // its group.
+            let mut ranked: Vec<(u8, usize, &'static FeatureDef, &'static str)> = Vec::new();
+            let mut order = 0usize;
+            for group in groups() {
+                for def in features_in(group)
+                    .filter(|def| allowed.as_ref().is_none_or(|set| set.contains(def.id)))
+                {
+                    if let Some(score) = match_score(def.title, def.id, group, &query) {
+                        ranked.push((score, order, def, group));
+                    }
+                    order += 1;
+                }
+            }
+            ranked.sort_by_key(|(score, order, ..)| (*score, *order));
+            if !ranked.is_empty() {
+                let items: Vec<&'static FeatureDef> =
+                    ranked.iter().map(|(_, _, def, _)| *def).collect();
+                for (_, _, def, group) in &ranked {
+                    matches.flat.push((def, group));
+                }
+                matches.groups.push(("Best matches", items));
+            }
+            return matches;
+        }
         for group in groups() {
             let items: Vec<&'static FeatureDef> = features_in(group)
                 .filter(|def| allowed.as_ref().is_none_or(|set| set.contains(def.id)))
-                .filter(|def| {
-                    query.is_empty()
-                        || def.title.to_lowercase().contains(&query)
-                        || def.id.contains(&query)
-                })
                 .collect();
             if items.is_empty() {
                 continue;
@@ -128,6 +148,24 @@ impl Workspace {
         if let Some(state) = &mut self.node_search {
             let current = state.highlight as isize;
             state.highlight = (current + delta).rem_euclid(total as isize) as usize;
+        }
+        // The list also holds one header per group, so the child index of a
+        // row is its flat index plus the headers above it.
+        if let Some(state) = &self.node_search {
+            let matches = self.search_matches(cx);
+            let mut child = 0usize;
+            let mut seen = 0usize;
+            'walk: for (_, items) in &matches.groups {
+                child += 1;
+                for _ in items {
+                    if seen == state.highlight {
+                        break 'walk;
+                    }
+                    seen += 1;
+                    child += 1;
+                }
+            }
+            state.scroll.scroll_to_item(child);
         }
         cx.notify();
     }
@@ -155,16 +193,8 @@ impl Workspace {
         self.session.update(cx, |session, cx| {
             session.canvas.update(cx, |canvas, cx| {
                 canvas.begin_edit();
-                let position = if to.is_some() {
-                    // The new output port should land near the drop point.
-                    CanvasPoint::new(at.x - card_width(feature), at.y - PORT_ANCHOR_Y)
-                } else if from.is_some() {
-                    CanvasPoint::new(at.x, at.y - PORT_ANCHOR_Y)
-                } else {
-                    at
-                };
                 let id = if feature == "loop_start" {
-                    match canvas.editor_mut().add_loop(position) {
+                    match canvas.editor_mut().add_loop(at) {
                         Some((start, _)) => start,
                         None => {
                             canvas.editor_mut().cancel_gesture();
@@ -172,50 +202,25 @@ impl Workspace {
                         }
                     }
                 } else {
-                    let Some(id) = canvas.editor_mut().add_node(feature, position) else {
+                    let Some(id) = canvas.editor_mut().add_node(feature, at) else {
                         canvas.editor_mut().cancel_gesture();
                         return;
                     };
                     id
                 };
-                if let Some((from_node, from_port)) = &from {
-                    let ports = canvas
-                        .editor()
-                        .graph()
-                        .node(&id)
-                        .map(|node| node.input_ports())
-                        .unwrap_or_default();
-                    for port in ports {
-                        if try_connect(
-                            canvas.editor().graph(),
-                            from_node,
-                            from_port,
-                            &id,
-                            &port.name,
-                        )
-                        .is_ok()
-                        {
-                            let _ = canvas
-                                .editor_mut()
-                                .connect(from_node, from_port, &id, &port.name);
-                            break;
-                        }
-                    }
-                } else if let Some((to_node, to_port)) = &to
-                    && let Some(output) = canvas
-                        .editor()
-                        .graph()
-                        .node(&id)
-                        .and_then(|node| node.output_port())
-                    && try_connect(canvas.editor().graph(), &id, &output.name, to_node, to_port)
-                        .is_ok()
-                {
-                    let _ = canvas
-                        .editor_mut()
-                        .connect(&id, &output.name, to_node, to_port);
-                }
+                // Connect first, so the port that got the wire is the one
+                // placed on the drop point; then clear any card it covers.
+                let anchor =
+                    placement::connect_new(canvas.editor_mut(), &id, from.as_ref(), to.as_ref());
+                placement::place_new(
+                    canvas.editor_mut(),
+                    &id,
+                    at,
+                    anchor.as_ref().map(|(port, side)| (port.as_str(), *side)),
+                );
                 canvas.commit_edit(cx);
-                canvas.select_only(id, cx);
+                canvas.select_only(id.clone(), cx);
+                canvas.reveal_node(&id, cx);
                 cx.emit(canvas::CanvasEvent::FocusInspector);
             });
         });
@@ -274,6 +279,7 @@ impl Workspace {
         let slide = 2.0 * (1.0 - t);
         let matches = self.search_matches(cx);
         let highlight = self.node_search.as_ref().map(|s| s.highlight).unwrap_or(0);
+        let scroll = state.scroll.clone();
         let input = self.node_search_input.clone();
         let query_empty = input.read(cx).value().is_empty();
         let theme_fg = cx.theme().popover_foreground;
@@ -283,8 +289,9 @@ impl Workspace {
         let theme_accent_fg = cx.theme().accent_foreground;
         let close = cx.entity();
 
-        // Keys reach the popover before the focused input, through a capture
-        // phase listener painted alongside the popover itself.
+        // Keys reach the popover before the focused search field: the field
+        // sits inside the popover box, so a capture listener on the box sees
+        // every key first and keeps the ones the list owns.
         let keys = cx.entity();
         let catcher =
             div()
@@ -293,37 +300,25 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     close.update(cx, |this, cx| this.close_node_search(cx));
                 });
-        let key_frame = canvas(
-            move |_, _, _| {},
-            move |_, _, window, _| {
-                window.on_key_event(move |event: &KeyDownEvent, phase, _window, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    let key = event.keystroke.key.as_ref();
-                    match key {
-                        "up" | "down" | "escape" => {}
-                        // Plain Enter picks; a chord such as ctrl-enter belongs
-                        // to the window.
-                        "enter"
-                            if !event.keystroke.modifiers.control
-                                && !event.keystroke.modifiers.platform
-                                && !event.keystroke.modifiers.alt
-                                && !event.keystroke.modifiers.shift => {}
-                        _ => return,
-                    }
-                    keys.update(cx, |this, cx| match key {
-                        "up" => this.move_highlight(-1, cx),
-                        "down" => this.move_highlight(1, cx),
-                        "enter" => this.pick_highlight(cx),
-                        _ => this.close_node_search(cx),
-                    });
-                    cx.stop_propagation();
-                });
-            },
-        )
-        .absolute()
-        .size_full();
+        let on_key = move |event: &KeyDownEvent, _window: &mut Window, cx: &mut App| {
+            let key = event.keystroke.key.as_ref();
+            let mods = &event.keystroke.modifiers;
+            let plain = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+            match key {
+                "up" | "down" | "escape" => {}
+                // Plain Enter picks; a chord such as ctrl-enter belongs to the
+                // window.
+                "enter" if plain => {}
+                _ => return,
+            }
+            keys.update(cx, |this, cx| match key {
+                "up" => this.move_highlight(-1, cx),
+                "down" => this.move_highlight(1, cx),
+                "enter" => this.pick_highlight(cx),
+                _ => this.close_node_search(cx),
+            });
+            cx.stop_propagation();
+        };
 
         let mut list = div()
             .id("node-search-list")
@@ -333,7 +328,8 @@ impl Workspace {
             .flex_col()
             .px(px(6.0))
             .pb(px(6.0))
-            .overflow_y_scrollbar();
+            .overflow_y_scroll()
+            .track_scroll(&scroll);
         let mut index = 0usize;
         for (group, items) in &matches.groups {
             list = list.child(
@@ -347,6 +343,9 @@ impl Workspace {
             );
             for def in items {
                 let selected = index == highlight;
+                // With a query the list is one ranked group, so each row names
+                // its own catalog group.
+                let row_group = matches.flat.get(index).map(|(_, g)| *g).unwrap_or(group);
                 let id = def.id.to_string();
                 let entity = cx.entity();
                 list = list.child(
@@ -378,7 +377,7 @@ impl Workspace {
                                 } else {
                                     theme_muted
                                 })
-                                .child(*group),
+                                .child(row_group),
                         ),
                 );
                 index += 1;
@@ -398,9 +397,9 @@ impl Workspace {
             .absolute()
             .size_full()
             .child(catcher)
-            .child(key_frame)
             .child(
                 div()
+                    .capture_key_down(on_key)
                     .absolute()
                     .left(px(left))
                     .top(px((top + slide).max(8.0)))
@@ -455,5 +454,44 @@ pub fn watch_node_search_input(
         state.query = query;
         state.highlight = 0;
         cx.notify();
+    }
+}
+
+/// How well a feature matches the search text, lower is better. `None` hides
+/// it. Exact title, then title prefix, then a word prefix, then anywhere in
+/// the title, then the id, then the group name.
+pub fn match_score(title: &str, id: &str, group: &str, query: &str) -> Option<u8> {
+    let title = title.to_lowercase();
+    if title == query {
+        Some(0)
+    } else if title.starts_with(query) {
+        Some(1)
+    } else if title
+        .split([' ', '_', '-'])
+        .any(|word| word.starts_with(query))
+    {
+        Some(2)
+    } else if title.contains(query) {
+        Some(3)
+    } else if id.contains(query) {
+        Some(4)
+    } else if group.to_lowercase().contains(query) {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_score;
+
+    #[test]
+    fn a_title_prefix_ranks_above_a_word_inside_another_title() {
+        let head = match_score("Head", "head", "Select", "head").unwrap();
+        let headers = match_score("Change headers", "change_headers", "Labels", "head").unwrap();
+        assert!(head < headers);
+        assert_eq!(match_score("Sort", "sort", "Shape", "zzz"), None);
+        assert_eq!(match_score("Sort", "sort", "Shape", "shape"), Some(5));
     }
 }

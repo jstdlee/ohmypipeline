@@ -656,12 +656,36 @@ impl CanvasModel {
             cx.emit(CanvasEvent::SelectionChanged);
             return Some(start);
         }
-        let id = if let Some(selected) = self.selected_node().map(|node| node.id.clone()) {
+        self.editor.begin_gesture();
+        let added = if let Some(selected) = self.selected_node().map(|node| node.id.clone()) {
             self.editor.add_after(&selected, feature)
         } else {
             self.editor.add_node(feature, at)
-        }?;
+        };
+        let Some(id) = added else {
+            self.editor.cancel_gesture();
+            return None;
+        };
+        // Repeated adds must not stack on one spot: push the card below any
+        // card it would cover.
+        if let Some(position) = self
+            .editor
+            .graph()
+            .node(&id)
+            .map(|node| node.position_point())
+        {
+            let free = crate::placement::free_origin(&self.editor, &id, position);
+            if free.y != position.y {
+                self.editor.move_nodes(
+                    std::slice::from_ref(&id),
+                    Point::new(0.0, free.y - position.y),
+                    false,
+                );
+            }
+        }
+        self.editor.commit_gesture();
         self.selection = vec![id.clone()];
+        self.reveal_node(&id, cx);
         self.enter_node(&id);
         self.changed(cx);
         cx.emit(CanvasEvent::FocusInspector);
@@ -2532,6 +2556,48 @@ impl CanvasModel {
             started: Instant::now(),
             duration: motion::ENTER,
         });
+    }
+
+    /// Pan the camera the least amount that brings a node's whole card into
+    /// the viewport, with a margin. A card already in view keeps the camera.
+    pub fn reveal_node(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(bounds) = *self.viewport.borrow() else {
+            return;
+        };
+        let Some(node) = self.editor.graph().node(id) else {
+            return;
+        };
+        let camera = self.editor.graph().camera;
+        let (origin, width, height) = crate::layout::card_rect(node);
+        let margin = 32.0;
+        let view_w = bounds.size.width.as_f32();
+        let view_h = bounds.size.height.as_f32();
+        let left = origin.x * camera.zoom + camera.x;
+        let top = origin.y * camera.zoom + camera.y;
+        let right = left + width * camera.zoom;
+        let bottom = top + height * camera.zoom;
+        let mut dx = 0.0;
+        if right > view_w - margin {
+            dx = view_w - margin - right;
+        }
+        if left + dx < margin {
+            dx = margin - left;
+        }
+        let mut dy = 0.0;
+        if bottom > view_h - margin {
+            dy = view_h - margin - bottom;
+        }
+        if top + dy < margin {
+            dy = margin - top;
+        }
+        if dx != 0.0 || dy != 0.0 {
+            let to = Camera {
+                x: camera.x + dx,
+                y: camera.y + dy,
+                zoom: camera.zoom,
+            };
+            self.animate_camera(to, true, cx);
+        }
     }
 
     fn animate_camera(&mut self, to: Camera, quiet: bool, cx: &mut Context<Self>) {
