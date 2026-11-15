@@ -9,6 +9,18 @@ use serde_json::Value;
 
 use graph::{Anchor, cell_text};
 
+/// Series colors for charts: the first five slots of a categorical palette
+/// checked for color-blind separation, stepped for the light or dark
+/// surface. Hues go in this fixed order, so a series keeps its color.
+pub fn series_palette(dark: bool) -> [Hsla; 5] {
+    let hex: [u32; 5] = if dark {
+        [0x3987e5, 0xd95926, 0x199e70, 0xc98500, 0xd55181]
+    } else {
+        [0x2a78d6, 0xeb6834, 0x1baf7a, 0xeda100, 0xe87ba4]
+    };
+    hex.map(|value| gpui_kit::rgb(value).into())
+}
+
 /// Window offset of a placed title or legend inside a plot box.
 /// `x` and `y` are fractions of the box. The anchor says which corner of the
 /// element sits on that point.
@@ -108,6 +120,128 @@ pub fn points_from(
         return Err(format!("{y_name} has no numbers"));
     }
     Ok(points)
+}
+
+/// The points a chart node draws, read from its settings the same way on
+/// the card and in the Chart tab: `ys` (several values) wins over `y`, and
+/// `y_axes` puts a value on the right axis. The result is shaped for the
+/// mark by [`shape_for_mark`].
+pub fn points_for_node(
+    columns: &[String],
+    rows: &[Vec<Value>],
+    node: &graph::Node,
+) -> Result<(Vec<PlotPoint>, Option<String>), String> {
+    let split = |text: String| -> Vec<String> {
+        text.split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut y_names = split(node.param_str("ys"));
+    let y = node.param_str("y");
+    if y_names.is_empty() && !y.is_empty() {
+        y_names.push(y);
+    }
+    let axes: Vec<(String, String)> = split(node.param_str("y_axes"))
+        .into_iter()
+        .filter_map(|part| {
+            let (name, axis) = part.split_once(':')?;
+            let axis = if axis.trim() == "right" {
+                "right"
+            } else {
+                "left"
+            };
+            Some((name.trim().to_string(), axis.to_string()))
+        })
+        .collect();
+    let mark = node.param_str("mark");
+    let bins = node.param_i64("bins").unwrap_or(10).clamp(1, 200) as usize;
+    let points = points_for_encodings(
+        columns,
+        rows,
+        &node.param_str("x"),
+        &y_names,
+        &node.param_str("series"),
+        &axes,
+    )?;
+    Ok(shape_for_mark(points, &mark, bins))
+}
+
+/// Make the points fit the mark.
+///
+/// A histogram counts the values in `bins` equal-width ranges. A bar, line
+/// or area with several rows on one x (in one series) sums them, so no mark
+/// hides another; the note says so. Other marks pass through.
+pub fn shape_for_mark(
+    points: Vec<PlotPoint>,
+    mark: &str,
+    bins: usize,
+) -> (Vec<PlotPoint>, Option<String>) {
+    if mark == "histogram" {
+        return (histogram(&points, bins.max(1)), None);
+    }
+    if !matches!(mark, "bar" | "line" | "area") {
+        return (points, None);
+    }
+    let mut out: Vec<PlotPoint> = Vec::new();
+    let mut summed = false;
+    for point in points {
+        if let Some(existing) = out.iter_mut().find(|item| {
+            item.x == point.x && item.series == point.series && item.axis == point.axis
+        }) {
+            existing.y += point.y;
+            summed = true;
+        } else {
+            out.push(point);
+        }
+    }
+    let note = summed.then(|| "Rows that share an x value are summed.".to_string());
+    (out, note)
+}
+
+fn histogram(points: &[PlotPoint], bins: usize) -> Vec<PlotPoint> {
+    let values: Vec<f32> = points
+        .iter()
+        .map(|point| point.y)
+        .filter(|y| y.is_finite())
+        .collect();
+    let Some(min) = values.iter().copied().reduce(f32::min) else {
+        return Vec::new();
+    };
+    let max = values.iter().copied().fold(min, f32::max);
+    let width = if max > min {
+        (max - min) / bins as f32
+    } else {
+        1.0
+    };
+    let bins = if max > min { bins } else { 1 };
+    let mut counts = vec![0usize; bins];
+    for value in &values {
+        let slot = (((value - min) / width) as usize).min(bins - 1);
+        counts[slot] += 1;
+    }
+    let short = |value: f32| {
+        if value.fract().abs() < 1e-4 {
+            format!("{value:.0}")
+        } else {
+            format!("{value:.2}")
+        }
+    };
+    counts
+        .iter()
+        .enumerate()
+        .map(|(index, count)| {
+            let low = min + width * index as f32;
+            PlotPoint {
+                x: format!("{}–{}", short(low), short(low + width)),
+                y: *count as f32,
+                series: "count".into(),
+                index,
+                axis: "left".into(),
+            }
+        })
+        .collect()
 }
 
 pub fn points_for_encodings(
@@ -269,6 +403,9 @@ pub fn feature_chart(
             .y_axis(true)
             .y_tick_count(4)
             .grid(index == 0)
+            // Straight segments: a smoothed curve invents values between
+            // categories and overshoots the real points.
+            .linear()
             .dot()
             .name(series_name.clone())
             .stroke(color)
@@ -421,4 +558,61 @@ fn swatch(name: &str, color: Hsla, foreground: Hsla) -> gpui_kit::Div {
                 .text_color(foreground)
                 .child(name.to_string()),
         )
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    fn point(x: &str, y: f32, series: &str) -> PlotPoint {
+        PlotPoint {
+            x: x.into(),
+            y,
+            series: series.into(),
+            index: 0,
+            axis: "left".into(),
+        }
+    }
+
+    #[test]
+    fn bars_on_one_x_are_summed_per_series() {
+        let points = vec![
+            point("Jan", 1.0, "N"),
+            point("Jan", 2.0, "N"),
+            point("Jan", 5.0, "S"),
+            point("Feb", 4.0, "N"),
+        ];
+        let (out, note) = shape_for_mark(points, "bar", 10);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].y, 3.0);
+        assert_eq!(out[1].series, "S");
+        assert!(note.is_some());
+        let (scatter, none) = shape_for_mark(
+            vec![point("a", 1.0, "s"), point("a", 2.0, "s")],
+            "scatter",
+            10,
+        );
+        assert_eq!(scatter.len(), 2);
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn a_histogram_counts_values_in_equal_ranges() {
+        let points: Vec<PlotPoint> = [0.0, 1.0, 2.0, 3.0, 9.0, 10.0]
+            .iter()
+            .map(|y| point("row", *y, "v"))
+            .collect();
+        let (out, _) = shape_for_mark(points, "histogram", 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].x, "0–5");
+        assert_eq!(out[0].y, 4.0);
+        assert_eq!(out[1].y, 2.0);
+        let (flat, _) = shape_for_mark(
+            vec![point("r", 3.0, "v"), point("r", 3.0, "v")],
+            "histogram",
+            5,
+        );
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].y, 2.0);
+    }
 }

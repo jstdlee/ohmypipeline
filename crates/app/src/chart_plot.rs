@@ -15,12 +15,50 @@ pub struct FeaturePlot {
 
 impl FeaturePlot {
     fn numbers(&self) -> Vec<(f32, f32)> {
-        self.data
+        numeric_xy(&self.data)
+    }
+}
+
+/// x and y as numbers. x is the x column when every x parses as a number,
+/// sorted so a line or an area runs left to right; otherwise the row order.
+pub fn numeric_xy(points: &[PlotPoint]) -> Vec<(f32, f32)> {
+    let parsed: Option<Vec<f32>> = points
+        .iter()
+        .map(|point| point.x.trim().parse::<f32>().ok().filter(|x| x.is_finite()))
+        .collect();
+    let mut rows: Vec<(f32, f32)> = match parsed {
+        Some(xs) if !xs.is_empty() => xs.into_iter().zip(points.iter().map(|p| p.y)).collect(),
+        _ => points
             .iter()
             .enumerate()
-            .map(|(index, datum)| (index as f32, datum.y))
-            .collect()
-    }
+            .map(|(index, point)| (index as f32, point.y))
+            .collect(),
+    };
+    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    rows
+}
+
+/// The x and y ranges to draw. y always includes zero, so a bar or an area
+/// has a baseline, and it goes below zero when a value does.
+pub fn domains(rows: &[(f32, f32)]) -> ((f32, f32), (f32, f32)) {
+    let min_x = rows.iter().map(|row| row.0).fold(f32::INFINITY, f32::min);
+    let max_x = rows
+        .iter()
+        .map(|row| row.0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_y = rows.iter().map(|row| row.1).fold(0.0_f32, f32::min);
+    let max_y = rows.iter().map(|row| row.1).fold(0.0_f32, f32::max);
+    let x = if min_x.is_finite() && max_x > min_x {
+        (min_x, max_x)
+    } else {
+        (min_x.min(0.0), min_x.max(0.0) + 1.0)
+    };
+    let y = if max_y > min_y {
+        (min_y, max_y)
+    } else {
+        (min_y, min_y + 1.0)
+    };
+    (x, y)
 }
 
 impl Plot for FeaturePlot {
@@ -61,14 +99,14 @@ impl Plot for FeaturePlot {
             }
             "area" => {
                 let rows = self.numbers();
-                let max_x = (rows.len().saturating_sub(1) as f32).max(1.0);
-                let max_y = rows.iter().map(|row| row.1).fold(0.0, f32::max).max(1.0);
-                let x = ScaleLinear::new([0.0, max_x], [0.0, width]);
-                let y = ScaleLinear::new([0.0, max_y], [height, 8.0]);
+                let ((x0, x1), (y0, y1)) = domains(&rows);
+                let x = ScaleLinear::new([x0, x1], [0.0, width]);
+                let y = ScaleLinear::new([y0, y1], [height, 8.0]);
+                let baseline = y.tick(&0.0).unwrap_or(height);
                 Area::new()
                     .data(rows)
                     .x(move |row: &(f32, f32)| x.tick(&row.0))
-                    .y0(height)
+                    .y0(baseline)
                     .y1(move |row: &(f32, f32)| y.tick(&row.1))
                     .fill(color.opacity(0.28))
                     .stroke(color)
@@ -91,10 +129,9 @@ impl Plot for FeaturePlot {
             }
             "scatter" => {
                 let rows = self.numbers();
-                let max_x = (rows.len().saturating_sub(1) as f32).max(1.0);
-                let max_y = rows.iter().map(|row| row.1).fold(0.0, f32::max).max(1.0);
-                let x = ScaleLinear::new([0.0, max_x], [0.0, width]);
-                let y = ScaleLinear::new([0.0, max_y], [height, 8.0]);
+                let ((x0, x1), (y0, y1)) = domains(&rows);
+                let x = ScaleLinear::new([x0, x1], [0.0, width]);
+                let y = ScaleLinear::new([y0, y1], [height, 8.0]);
                 Line::new()
                     .data(rows)
                     .x(move |row: &(f32, f32)| x.tick(&row.0))
@@ -106,10 +143,9 @@ impl Plot for FeaturePlot {
             }
             _ => {
                 let rows = self.numbers();
-                let max_x = (rows.len().saturating_sub(1) as f32).max(1.0);
-                let max_y = rows.iter().map(|row| row.1).fold(0.0, f32::max).max(1.0);
-                let x = ScaleLinear::new([0.0, max_x], [0.0, width]);
-                let y = ScaleLinear::new([0.0, max_y], [height, 8.0]);
+                let ((x0, x1), (y0, y1)) = domains(&rows);
+                let x = ScaleLinear::new([x0, x1], [0.0, width]);
+                let y = ScaleLinear::new([y0, y1], [height, 8.0]);
                 let _ = point(px(0.0), px(0.0));
                 Line::new()
                     .data(rows)
@@ -128,5 +164,35 @@ impl IntoElement for FeaturePlot {
 
     fn into_element(self) -> Self::Element {
         PlotElement::new(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(x: &str, y: f32) -> PlotPoint {
+        PlotPoint {
+            x: x.into(),
+            y,
+            series: "s".into(),
+            index: 0,
+            axis: "left".into(),
+        }
+    }
+
+    #[test]
+    fn numeric_x_is_used_and_sorted() {
+        let rows = numeric_xy(&[point("10", 1.0), point("2", 5.0)]);
+        assert_eq!(rows, vec![(2.0, 5.0), (10.0, 1.0)]);
+        let labels = numeric_xy(&[point("East", 1.0), point("2", 5.0)]);
+        assert_eq!(labels, vec![(0.0, 1.0), (1.0, 5.0)]);
+    }
+
+    #[test]
+    fn negative_values_widen_the_y_domain() {
+        let ((x0, x1), (y0, y1)) = domains(&[(0.0, -3.0), (4.0, 2.0)]);
+        assert_eq!((x0, x1), (0.0, 4.0));
+        assert_eq!((y0, y1), (-3.0, 2.0));
     }
 }

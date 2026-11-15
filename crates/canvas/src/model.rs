@@ -26,7 +26,7 @@ use graph::{
 
 use crate::layout::{self, Detail, Side, card_height, port_slots};
 use crate::motion;
-use crate::plot::{feature_chart, legend_entries, placed_origin, points_from};
+use crate::plot::{feature_chart, legend_entries, placed_origin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -2993,6 +2993,7 @@ impl Render for CanvasModel {
         let theme_bg = cx.theme().background;
         let theme_fg = cx.theme().foreground;
         let theme_card = cx.theme().background;
+        let series_colors = crate::plot::series_palette(cx.theme().mode.is_dark());
         let theme_raised = cx.theme().secondary;
         let theme_success = cx.theme().success;
         let theme_warning = cx.theme().warning;
@@ -3412,6 +3413,7 @@ impl Render for CanvasModel {
                             self.label_hover.clone(),
                             self.chart_metrics.clone(),
                             CardPaint {
+                                series: series_colors,
                                 card: theme_card,
                                 raised: theme_raised,
                                 fg: theme_fg,
@@ -3791,6 +3793,8 @@ fn rects_overlap(a: graph::Rect, b: graph::Rect) -> bool {
 }
 
 struct CardPaint {
+    /// Data colors for chart marks; see [`crate::plot::series_palette`].
+    series: [gpui_kit::Hsla; 5],
     card: gpui_kit::Hsla,
     raised: gpui_kit::Hsla,
     fg: gpui_kit::Hsla,
@@ -4487,23 +4491,38 @@ fn card_element(
                     &paint,
                     false,
                 ))
-                .when(detail == Detail::Full, |card| {
-                    card.children(output_body(
-                        entity.clone(),
-                        node,
-                        paint.frame.as_ref(),
-                        selected,
-                        reduced_motion,
-                        &paint,
-                        zoom,
-                        label_drag.clone(),
-                        label_hover.clone(),
-                        chart_metrics.clone(),
-                    ))
-                })
+                // Output cards keep their body at the compact level too: a
+                // fitted overview is exactly when the charts matter most.
+                .when(
+                    detail == Detail::Full
+                        || (detail == Detail::Compact && is_output_feature(&node.feature)),
+                    |card| {
+                        card.children(output_body(
+                            entity.clone(),
+                            node,
+                            paint.frame.as_ref(),
+                            selected,
+                            reduced_motion,
+                            &paint,
+                            zoom,
+                            label_drag.clone(),
+                            label_hover.clone(),
+                            chart_metrics.clone(),
+                        ))
+                    },
+                )
         }
     };
     card.into_any_element()
+}
+
+/// Features whose card body is the result itself: a chart, a table, or a
+/// file note.
+fn is_output_feature(feature: &str) -> bool {
+    matches!(
+        feature,
+        "chart" | "preview_table" | "to_csv" | "to_excel" | "to_json" | "to_parquet" | "to_sql"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4567,22 +4586,10 @@ fn output_body(
         );
     };
     let mark = node.param_str("mark");
-    let colors = [
-        paint.chart[0],
-        paint.chart[1],
-        paint.chart[2],
-        paint.chart[3],
-        paint.chart[4],
-    ];
+    let colors = paint.series;
     Some(
-        match points_from(
-            &frame.columns,
-            &frame.rows,
-            &node.param_str("x"),
-            &node.param_str("y"),
-            &node.param_str("series"),
-        ) {
-            Ok(points) => chart_on_card(
+        match crate::plot::points_for_node(&frame.columns, &frame.rows, node) {
+            Ok((points, _)) => chart_on_card(
                 entity,
                 node,
                 &mark,
@@ -4846,13 +4853,29 @@ fn chart_on_card(
         legend_size.0,
         legend_size.1,
     );
+    // The card header already names the node, so the plot title shows on the
+    // card only when the user typed one.
     let title = presentation
         .title
         .text
         .clone()
         .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| node.label.clone());
-    let legend_items = legend_entries(mark, &points, &colors);
+        .unwrap_or_default();
+    let mut legend_items = legend_entries(mark, &points, &colors);
+    // One series needs no legend: the card header already names it. Pie
+    // slices are categories and keep theirs.
+    if mark != "pie" && legend_items.len() == 1 {
+        legend_items.clear();
+    }
+    // A title or legend near the top gets its own strip, so it never sits on
+    // the marks. A label dragged lower is drawn where it was put.
+    let top_label =
+        (!title.is_empty() && title_y < 0.15) || (!legend_items.is_empty() && legend_y < 0.15);
+    let strip = if top_label {
+        16.0 * zoom.max(0.85)
+    } else {
+        0.0
+    };
     let (text_size, text_line) = layout::text_with_zoom(layout::TYPE_TEXT, zoom.max(0.85));
     let title_hot = label_hover
         .as_ref()
@@ -4891,16 +4914,18 @@ fn chart_on_card(
         .h(px(168.0 * zoom))
         .px(px(6.0 * zoom))
         .pb(px(6.0 * zoom))
-        .child(feature_chart(
-            mark,
-            points,
-            colors,
-            paint.fg,
-            reduced_motion,
-            selected,
-            &node.id,
-            "",
-            false,
+        .child(div().size_full().flex().flex_col().pt(px(strip)).child(
+            div().flex_1().min_h(px(0.0)).child(feature_chart(
+                mark,
+                points,
+                colors,
+                paint.fg,
+                reduced_motion,
+                selected,
+                &node.id,
+                "",
+                false,
+            )),
         ))
         .child(metric_probe(chart_metrics.clone(), node_id.clone(), 0))
         .when(!title.is_empty(), |box_element| {

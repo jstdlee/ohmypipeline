@@ -20,5 +20,6 @@ pub use layout::{
 };
 pub use model::{Badge, CanvasEvent, CanvasModel, FrameView, NodeCommand, Tool};
 pub use plot::{
-    PlotPoint, feature_chart, legend_entries, placed_origin, points_for_encodings, points_from,
+    PlotPoint, feature_chart, legend_entries, placed_origin, points_for_encodings, points_for_node,
+    points_from, series_palette, shape_for_mark,
 };

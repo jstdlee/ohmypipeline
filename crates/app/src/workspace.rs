@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use canvas::{
     Badge, CanvasEvent, CanvasModel, NodeCommand, Side, Tool, feature_chart, legend_entries,
-    points_for_encodings, port_slots,
+    port_slots,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -3734,9 +3734,6 @@ impl Render for ChartPanel {
                 .child("Select a chart feature")
                 .into_any_element();
         };
-        let x_name = node.param_str("x");
-        let y_name = node.param_str("y");
-        let series_name = node.param_str("series");
         let mark = node.param_str("mark");
         if rows.is_empty() {
             return div()
@@ -3754,24 +3751,16 @@ impl Render for ChartPanel {
                 .child(format!("{n} points. Aggregate or sample before charting."))
                 .into_any_element();
         }
-        let y_names = split_list(&node.param_str("ys"));
-        let y_names = if y_names.is_empty() && !y_name.is_empty() {
-            vec![y_name.clone()]
-        } else {
-            y_names
+        let (points, shaped) = match canvas::points_for_node(&columns, &rows, &node) {
+            Ok(points) => points,
+            Err(message) => {
+                return div()
+                    .p_4()
+                    .text_color(cx.theme().danger)
+                    .child(message)
+                    .into_any_element();
+            }
         };
-        let axes = axis_pairs(&node.param_str("y_axes"));
-        let points =
-            match points_for_encodings(&columns, &rows, &x_name, &y_names, &series_name, &axes) {
-                Ok(points) => points,
-                Err(message) => {
-                    return div()
-                        .p_4()
-                        .text_color(cx.theme().danger)
-                        .child(message)
-                        .into_any_element();
-                }
-            };
         let presentation = node.presentation.clone().unwrap_or_default();
         let title = presentation
             .title
@@ -3779,19 +3768,19 @@ impl Render for ChartPanel {
             .clone()
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| node.label.clone());
-        let colors = [
-            cx.theme().chart_1,
-            cx.theme().chart_2,
-            cx.theme().chart_3,
-            cx.theme().chart_4,
-            cx.theme().chart_5,
-        ];
-        let legend_items = legend_entries(&mark, &points, &colors);
+        let colors = canvas::series_palette(cx.theme().mode.is_dark());
+        let mut legend_items = legend_entries(&mark, &points, &colors);
+        // One series needs no legend: the title names it.
+        if mark != "pie" && legend_items.len() == 1 {
+            legend_items.clear();
+        }
         let log_note = chart_limitation(&node);
         let note = if error.is_some() {
             error.unwrap_or_default()
         } else if !log_note.is_empty() {
             log_note.clone()
+        } else if let Some(shaped) = shaped {
+            format!("preview · {shaped}")
         } else {
             "preview · the chart draws this window".into()
         };
@@ -3813,7 +3802,8 @@ impl Render for ChartPanel {
                 true,
                 &node.id,
                 &log_note,
-                true,
+                // The tab draws its own draggable legend over the plot.
+                false,
             )
         };
         let theme_fg = cx.theme().foreground;
@@ -5848,21 +5838,6 @@ fn split_list(text: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .map(str::to_string)
-        .collect()
-}
-
-fn axis_pairs(text: &str) -> Vec<(String, String)> {
-    split_list(text)
-        .into_iter()
-        .filter_map(|part| {
-            let (name, axis) = part.split_once(':')?;
-            let axis = if axis.trim() == "right" {
-                "right"
-            } else {
-                "left"
-            };
-            Some((name.trim().to_string(), axis.to_string()))
-        })
         .collect()
 }
 
