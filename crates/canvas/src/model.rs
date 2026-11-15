@@ -2062,7 +2062,14 @@ impl CanvasModel {
                         (id.clone(), next)
                     })
                     .collect();
-                self.editor.place(&placed_nodes, &placed_marks, false);
+                // A click is not a move: under 3 screen px the cards stay
+                // where they are, so a click never snaps them or dirties
+                // the file.
+                if (dx.abs() + dy.abs()) * zoom >= 3.0 {
+                    self.editor.place(&placed_nodes, &placed_marks, false);
+                } else {
+                    self.editor.place(&nodes, &marks, false);
+                }
                 if dx.abs() + dy.abs() < 4.0
                     && nodes.is_empty()
                     && marks.len() == 1
@@ -2892,47 +2899,153 @@ impl CanvasModel {
     /// The wire a dragged unconnected node could be inserted into, when the
     /// pointer is within 8 screen px and both connect rules would accept it.
     fn update_insert_hint(&mut self, node_id: &str, pointer: Point) {
+        self.insert_hint = insert_target(self.editor.graph(), node_id, pointer, self.zoom());
+    }
+
+    /// While a palette feature is dragged over the canvas, light the wire a
+    /// drop would insert it into. The test runs on a copy of the graph with
+    /// a stand-in node, so only a valid insert lights up.
+    pub fn drag_feature_over(
+        &mut self,
+        feature: &str,
+        window_point: GPoint<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self.canvas_of(self.local_of(window_point));
+        let mut trial = self.editor.graph().clone();
+        trial
+            .nodes
+            .push(Node::new(DRAG_NODE.to_string(), feature, at));
+        let hint = insert_target(&trial, DRAG_NODE, at, self.zoom());
+        if hint != self.insert_hint {
+            self.insert_hint = hint;
+            cx.notify();
+        }
+    }
+
+    /// Drop a palette feature at a window point: into the lit wire when there
+    /// is one, else in free space with its title under the pointer. One undo
+    /// step either way.
+    pub fn drop_feature(
+        &mut self,
+        feature: &str,
+        window_point: GPoint<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self.canvas_of(self.local_of(window_point));
         self.insert_hint = None;
-        let graph = self.editor.graph();
-        let Some(node) = graph.node(node_id) else {
+        self.editor.begin_gesture();
+        let Some(id) = self.editor.add_node(feature, at) else {
+            self.editor.cancel_gesture();
             return;
         };
-        if graph
-            .edges
-            .iter()
-            .any(|edge| edge.from == node_id || edge.to == node_id)
-        {
-            return;
-        }
-        let Some(input) = node.input_ports().into_iter().next() else {
-            return;
-        };
-        let Some(output) = node.output_port() else {
-            return;
-        };
-        let radius = 8.0 / self.zoom();
-        let hidden = crate::frames::collapsed_members(graph);
-        for edge in &graph.edges {
-            if edge.from == node_id || edge.to == node_id {
-                continue;
+        crate::placement::place_new(&mut self.editor, &id, at, None);
+        let target = insert_target(self.editor.graph(), &id, at, self.zoom());
+        if let Some(edge) = target {
+            // Keep the title under the pointer: the insert only rewires.
+            let position = self
+                .editor
+                .graph()
+                .node(&id)
+                .map(|node| node.position_point());
+            match self.editor.insert_node_on_edge(&edge, &id) {
+                Ok(()) => self.status = "node inserted into wire".to_string(),
+                Err(reason) => self.status = reject_message(reason, "node", "wire"),
             }
-            let Some(path) =
-                crate::frames::edge_wire_path_routed(&graph.nodes, &graph.frames, &hidden, edge)
-            else {
-                continue;
-            };
-            if layout::wire_hit(&path, pointer, radius).is_none() {
-                continue;
-            }
-            let mut trial = graph.clone();
-            trial.edges.retain(|item| item.id != edge.id);
-            if try_connect(&trial, &edge.from, &edge.from_port, node_id, &input.name).is_ok()
-                && try_connect(&trial, node_id, &output.name, &edge.to, &edge.to_port).is_ok()
+            if let Some(position) = position
+                && let Some(now) = self
+                    .editor
+                    .graph()
+                    .node(&id)
+                    .map(|node| node.position_point())
+                && (now.x != position.x || now.y != position.y)
             {
-                self.insert_hint = Some(edge.id.clone());
-                return;
+                self.editor.move_nodes(
+                    std::slice::from_ref(&id),
+                    Point::new(position.x - now.x, position.y - now.y),
+                    false,
+                );
             }
         }
+        self.editor.commit_gesture();
+        self.selection = vec![id.clone()];
+        self.reveal_node(&id, cx);
+        self.enter_node(&id);
+        self.changed(cx);
+        cx.emit(CanvasEvent::SelectionChanged);
+    }
+
+    pub fn clear_drag_hint(&mut self, cx: &mut Context<Self>) {
+        if self.insert_hint.take().is_some() {
+            cx.notify();
+        }
+    }
+}
+
+/// Id of the stand-in node a palette drag tests wires with. Never saved.
+const DRAG_NODE: &str = "__palette_drag";
+
+/// The wire an unconnected node at `pointer` would be inserted into: the
+/// first wire within 8 window px whose two ends accept the node's first
+/// input and its output.
+fn insert_target(graph: &graph::Graph, node_id: &str, pointer: Point, zoom: f32) -> Option<String> {
+    let node = graph.node(node_id)?;
+    if graph
+        .edges
+        .iter()
+        .any(|edge| edge.from == node_id || edge.to == node_id)
+    {
+        return None;
+    }
+    let input = node.input_ports().into_iter().next()?;
+    let output = node.output_port()?;
+    let radius = 8.0 / zoom.max(0.05);
+    let hidden = crate::frames::collapsed_members(graph);
+    for edge in &graph.edges {
+        let Some(path) =
+            crate::frames::edge_wire_path_routed(&graph.nodes, &graph.frames, &hidden, edge)
+        else {
+            continue;
+        };
+        if layout::wire_hit(&path, pointer, radius).is_none() {
+            continue;
+        }
+        let mut trial = graph.clone();
+        trial.edges.retain(|item| item.id != edge.id);
+        if try_connect(&trial, &edge.from, &edge.from_port, node_id, &input.name).is_ok()
+            && try_connect(&trial, node_id, &output.name, &edge.to, &edge.to_port).is_ok()
+        {
+            return Some(edge.id.clone());
+        }
+    }
+    None
+}
+
+/// What a palette row carries while it is dragged.
+#[derive(Clone)]
+pub struct FeatureDrag {
+    pub id: String,
+    pub title: String,
+}
+
+/// The small label that follows the pointer during a palette drag.
+pub struct FeatureGhost {
+    pub title: String,
+}
+
+impl Render for FeatureGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().popover_foreground)
+            .text_sm()
+            .shadow_md()
+            .child(self.title.clone())
     }
 }
 
@@ -3252,6 +3365,28 @@ impl Render for CanvasModel {
                 let entity = cx.entity();
                 move |paths: &gpui_kit::ExternalPaths, _window, cx| {
                     entity.update(cx, |this, cx| this.drop_paths(&paths.0, cx));
+                }
+            })
+            .on_drop({
+                let entity = cx.entity();
+                move |drag: &FeatureDrag, window, cx| {
+                    let at = window.mouse_position();
+                    entity.update(cx, |this, cx| this.drop_feature(&drag.id, at, cx));
+                }
+            })
+            .on_drag_move({
+                let entity = cx.entity();
+                move |event: &gpui_kit::DragMoveEvent<FeatureDrag>, _window, cx| {
+                    let inside = event.bounds.contains(&event.event.position);
+                    let feature = event.drag(cx).id.clone();
+                    let at = event.event.position;
+                    entity.update(cx, |this, cx| {
+                        if inside {
+                            this.drag_feature_over(&feature, at, cx);
+                        } else {
+                            this.clear_drag_hint(cx);
+                        }
+                    });
                 }
             })
             .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {

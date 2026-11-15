@@ -3213,8 +3213,27 @@ impl Render for PalettePanel {
                         .cursor_pointer()
                         .hover(move |style| style.bg(row_hover))
                         .child(icon)
-                        .child(title)
-                        .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                        .child(title.clone())
+                        .tooltip({
+                            let text = "Click to add, or drag onto the canvas or a wire";
+                            move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                            }
+                        })
+                        // A drag carries the feature to the canvas; a click
+                        // that never moved adds it next to the selection.
+                        .on_drag(
+                            canvas::FeatureDrag {
+                                id: id.clone(),
+                                title: feature.title.to_string(),
+                            },
+                            |drag, _offset, _window, cx| {
+                                cx.new(|_| canvas::FeatureGhost {
+                                    title: drag.title.clone(),
+                                })
+                            },
+                        )
+                        .on_click(move |_, _, cx| {
                             session.update(cx, |session, cx| {
                                 session.canvas.update(cx, |canvas, cx| {
                                     let _ = canvas.add_feature(&id, cx);
