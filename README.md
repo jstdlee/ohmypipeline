@@ -12,6 +12,7 @@ Pipelines are UTF-8 JSON files, `*.pp`.
 | --- | --- |
 | [DESIGN.md](DESIGN.md) | The product. |
 | [PRD.md](PRD.md) | What to build, and in what order. |
+| [docs/polish-v3.md](docs/polish-v3.md) | Latest dev log: fixes, proof, and what is left. |
 
 When the two disagree about sequence or about the first build, `PRD.md` wins.
 
